@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, time, sqlite3
+import os, json, hmac, hashlib, time, sqlite3, logging
 from urllib.parse import parse_qsl
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header
@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 from urllib.error import HTTPError, URLError
 
+logger = logging.getLogger("easytrip.telegram_auth")
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DATABASE_PATH", "easytrip.db")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://marckgulyaev-art.github.io").split(",")
@@ -34,17 +35,45 @@ def init_db():
 def startup(): init_db()
 
 def verify_telegram_init_data(init_data: str):
-    if not BOT_TOKEN: raise HTTPException(503, "Backend BOT_TOKEN is not configured in Render Environment")
+    """Validate Telegram WebApp initData without ever logging its contents or secrets."""
+    if not BOT_TOKEN:
+        logger.error("Telegram auth unavailable: BOT_TOKEN is not configured")
+        raise HTTPException(503, "Backend BOT_TOKEN is not configured in Render Environment")
+
     try:
-        parsed = dict(parse_qsl(init_data, keep_blank_values=True)); received_hash = parsed.pop("hash"); auth_date = int(parsed.get("auth_date", "0"))
-    except Exception: raise HTTPException(401, "Invalid Telegram initData")
-    if not auth_date or abs(time.time()-auth_date)>86400: raise HTTPException(401, "Telegram initData expired")
-    data_check_string = "\n".join(f"{k}={v}" for k,v in sorted(parsed.items()))
-    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode(), hashlib.sha256).digest()
-    calculated_hash = hmac.new(secret_key, data_check_string.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(calculated_hash, received_hash): raise HTTPException(401, "Telegram signature verification failed")
-    try: return json.loads(parsed["user"])
-    except Exception: raise HTTPException(401, "Telegram user missing")
+        pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True)
+        parsed = dict(pairs)
+        # Duplicate keys make the signed payload ambiguous; reject instead of silently
+        # validating a different payload after dict() overwrites a value.
+        if len(parsed) != len(pairs):
+            raise ValueError("duplicate initData fields")
+        received_hash = parsed.pop("hash")
+        auth_date = int(parsed.get("auth_date", "0"))
+    except Exception as exc:
+        logger.warning("Telegram auth rejected: malformed initData (length=%s)", len(init_data or ""))
+        raise HTTPException(401, "Invalid Telegram initData") from exc
+
+    age_seconds = int(time.time()) - auth_date if auth_date else None
+    if not auth_date or age_seconds is None or age_seconds > 86400 or age_seconds < -60:
+        logger.warning("Telegram auth rejected: auth_date outside allowed window (age_seconds=%s)", age_seconds)
+        raise HTTPException(401, "Telegram initData expired")
+
+    data_check_string = "\n".join(f"{k}={v}" for k, v in sorted(parsed.items()))
+    secret_key = hmac.new(b"WebAppData", BOT_TOKEN.encode("utf-8"), hashlib.sha256).digest()
+    calculated_hash = hmac.new(secret_key, data_check_string.encode("utf-8"), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(calculated_hash, received_hash):
+        # Safe diagnostics only: never log initData, user payload, token, or either hash.
+        logger.warning(
+            "Telegram signature mismatch: initData_length=%s fields=%s token_length=%s hash_length=%s",
+            len(init_data), sorted(parsed.keys()), len(BOT_TOKEN), len(received_hash)
+        )
+        raise HTTPException(401, "Telegram signature verification failed")
+
+    try:
+        return json.loads(parsed["user"])
+    except Exception as exc:
+        logger.warning("Telegram auth rejected: signature valid but user payload is missing/invalid")
+        raise HTTPException(401, "Telegram user missing") from exc
 
 def telegram_user(init_data: Optional[str]):
     if not init_data: raise HTTPException(401, "Open this app from Telegram")
