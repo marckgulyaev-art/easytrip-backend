@@ -4,10 +4,15 @@ from typing import Optional
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 DB_PATH = os.getenv("DATABASE_PATH", "easytrip.db")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://marckgulyaev-art.github.io").split(",")
+TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
+TRAVELPAYOUTS_MARKER = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
 app = FastAPI(title="EasyTrip API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
 
@@ -134,3 +139,70 @@ def delete_favorite(favorite_id: int, x_telegram_init_data: Optional[str]=Header
     u=telegram_user(x_telegram_init_data); tid=int(u["id"])
     with db() as con: cur=con.execute("DELETE FROM favorites WHERE id=? AND telegram_id=?",(favorite_id,tid))
     return {"deleted":bool(cur.rowcount),"favorites":user_favorites(tid)}
+
+
+@app.get("/api/flights/search")
+def search_flights(
+    origin: str,
+    destination: str,
+    departure_at: Optional[str] = None,
+    return_at: Optional[str] = None,
+    currency: str = "rub",
+    limit: int = 10,
+    x_telegram_init_data: Optional[str] = Header(default=None),
+):
+    """Search cached Aviasales prices. Credentials stay on the server."""
+    telegram_user(x_telegram_init_data)
+    if not TRAVELPAYOUTS_TOKEN:
+        raise HTTPException(503, "Travelpayouts API token is not configured")
+    origin = origin.strip().upper()
+    destination = destination.strip().upper()
+    if len(origin) != 3 or len(destination) != 3 or not origin.isalpha() or not destination.isalpha():
+        raise HTTPException(400, "Origin and destination must be valid 3-letter IATA codes")
+    if origin == destination:
+        raise HTTPException(400, "Origin and destination must be different")
+    if departure_at and (len(departure_at) != 10 or departure_at[4] != "-" or departure_at[7] != "-"):
+        raise HTTPException(400, "departure_at must use YYYY-MM-DD format")
+    if return_at and (len(return_at) != 10 or return_at[4] != "-" or return_at[7] != "-"):
+        raise HTTPException(400, "return_at must use YYYY-MM-DD format")
+    if departure_at and return_at and return_at < departure_at:
+        raise HTTPException(400, "Return date cannot be earlier than departure date")
+    limit = max(1, min(int(limit), 30))
+    params = {
+        "origin": origin, "destination": destination, "currency": currency.lower(),
+        "period_type": "year", "page": 1, "limit": limit,
+        "show_to_affiliates": "true", "sorting": "price", "trip_class": 0,
+    }
+    if departure_at:
+        params["depart_date"] = departure_at
+    if return_at:
+        params["return_date"] = return_at
+    url = "https://api.travelpayouts.com/v2/prices/latest?" + urlencode(params)
+    request = Request(url, headers={"X-Access-Token": TRAVELPAYOUTS_TOKEN, "Accept": "application/json"})
+    try:
+        with urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except HTTPError as exc:
+        if exc.code in (401, 403):
+            raise HTTPException(502, "Aviasales authorization failed. Check the Travelpayouts API token and program access.")
+        if exc.code == 429:
+            raise HTTPException(503, "Aviasales rate limit reached. Please try again later.")
+        raise HTTPException(502, f"Aviasales API returned HTTP {exc.code}")
+    except (URLError, TimeoutError):
+        raise HTTPException(502, "Could not connect to Aviasales API")
+    except (ValueError, json.JSONDecodeError):
+        raise HTTPException(502, "Aviasales returned an invalid response")
+    if payload.get("error"):
+        raise HTTPException(502, "Aviasales API error: " + str(payload.get("error"))[:200])
+    records = payload.get("data") or []
+    results = []
+    for item in records:
+        results.append({
+            "origin": item.get("origin"), "destination": item.get("destination"),
+            "depart_date": item.get("depart_date"), "return_date": item.get("return_date"),
+            "price": item.get("value"), "currency": payload.get("currency", currency.lower()),
+            "airline": item.get("airline"), "transfers": item.get("number_of_changes"),
+            "duration": item.get("duration"), "found_at": item.get("found_at"),
+            "actual": bool(item.get("actual")), "expires_at": item.get("expires_at"),
+        })
+    return {"success": bool(payload.get("success", True)), "cached": True, "currency": payload.get("currency", currency.lower()), "results": results, "count": len(results), "marker_configured": bool(TRAVELPAYOUTS_MARKER), "notice": "Цены из кэша Aviasales. Перед покупкой проверьте актуальную стоимость у продавца."}

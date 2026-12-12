@@ -17,6 +17,7 @@
 - `POST /api/xp?xp=...` — начислить XP (служебный endpoint)
 - `GET/POST /api/favorites` — избранное
 - `DELETE /api/favorites/{id}` — удалить из избранного
+- `GET /api/flights/search` — поиск кэшированных цен Aviasales (требует Telegram initData)
 
 Все пользовательские API требуют заголовок `X-Telegram-Init-Data` и проверяют подпись Telegram.
 
@@ -25,6 +26,8 @@
 - `BOT_TOKEN` — токен бота (секрет, не коммитить)
 - `DATABASE_PATH` — `/var/data/easytrip.db`
 - `ALLOWED_ORIGINS` — origin GitHub Pages Mini App, без завершающего `/`
+- `TRAVELPAYOUTS_TOKEN` — API Token Travelpayouts (секрет, только в Render)
+- `TRAVELPAYOUTS_MARKER` — партнёрский marker (пока резерв для следующего шага)
 
 В `render.yaml` настроен persistent disk `/var/data` (1 GB). Если тариф Render не поддерживает диск, SQLite будет временной и данные могут потеряться при redeploy.
 

@@ -11,6 +11,10 @@ services:
         value: /var/data/easytrip.db
       - key: ALLOWED_ORIGINS
         value: https://marckgulyaev-art.github.io
+      - key: TRAVELPAYOUTS_TOKEN
+        sync: false
+      - key: TRAVELPAYOUTS_MARKER
+        sync: false
     disk:
       name: easytrip-data
       mountPath: /var/data
