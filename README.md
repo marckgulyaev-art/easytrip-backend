@@ -40,3 +40,12 @@
 
 ## Важно
 Проверена компиляция Python. Реальное Telegram-подключение, подпись initData и работа Render требуют теста в Telegram после deploy.
+
+### Aviasales affiliate deep links
+
+For automatic Travelpayouts link conversion, configure all three Render variables:
+- `TRAVELPAYOUTS_TOKEN` — Travelpayouts API token.
+- `TRAVELPAYOUTS_MARKER` — numeric Travelpayouts partner ID.
+- `TRAVELPAYOUTS_TRS` — numeric project/traffic-source ID subscribed to Aviasales.
+
+If marker or TRS is missing, flight search still returns ordinary Aviasales links, but those links are not guaranteed to track affiliate attribution. The backend flags this in each result (`is_affiliate_link`).

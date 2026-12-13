@@ -14,6 +14,7 @@ DB_PATH = os.getenv("DATABASE_PATH", "easytrip.db")
 ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://marckgulyaev-art.github.io").split(",")
 TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
 TRAVELPAYOUTS_MARKER = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
+TRAVELPAYOUTS_TRS = os.getenv("TRAVELPAYOUTS_TRS", "").strip()
 YANDEX_TRAVEL_OAUTH_TOKEN = os.getenv("YANDEX_TRAVEL_OAUTH_TOKEN", "").strip()
 YANDEX_TRAVEL_AFFILIATE_CLID = os.getenv("YANDEX_TRAVEL_AFFILIATE_CLID", "").strip()
 app = FastAPI(title="EasyTrip API", version="0.2.0")
@@ -172,6 +173,49 @@ def delete_favorite(favorite_id: int, x_telegram_init_data: Optional[str]=Header
     return {"deleted":bool(cur.rowcount),"favorites":user_favorites(tid)}
 
 
+def create_aviasales_partner_link(destination_url: str, sub_id: str = "easytrip_flights"):
+    """Convert an Aviasales deep link into a Travelpayouts affiliate link.
+
+    If marker/TRS are not configured, return the normal destination URL and
+    explicitly mark it as non-affiliate; never fabricate a partner URL.
+    """
+    if not TRAVELPAYOUTS_MARKER or not TRAVELPAYOUTS_TRS:
+        return destination_url, False
+    try:
+        trs = int(TRAVELPAYOUTS_TRS)
+        marker = int(TRAVELPAYOUTS_MARKER)
+    except ValueError:
+        logger.error("Travelpayouts marker/TRS must be numeric")
+        return destination_url, False
+
+    body = {
+        "trs": trs,
+        "marker": marker,
+        "shorten": True,
+        "links": [{"url": destination_url, "sub_id": sub_id}],
+    }
+    request = Request(
+        "https://api.travelpayouts.com/links/v1/create",
+        data=json.dumps(body).encode("utf-8"),
+        headers={
+            "X-Access-Token": TRAVELPAYOUTS_TOKEN,
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=12) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        links = (((payload or {}).get("result") or {}).get("links") or [])
+        if links and links[0].get("code") == "success" and links[0].get("partner_url"):
+            return links[0]["partner_url"], True
+        logger.warning("Travelpayouts link conversion failed: %s", (links[0].get("message") if links else "empty response"))
+    except Exception as exc:
+        logger.warning("Travelpayouts link conversion unavailable: %s", type(exc).__name__)
+    return destination_url, False
+
+
 @app.get("/api/flights/search")
 def search_flights(
     origin: str,
@@ -182,7 +226,7 @@ def search_flights(
     limit: int = 10,
     x_telegram_init_data: Optional[str] = Header(default=None),
 ):
-    """Search cached Aviasales prices. Credentials stay on the server."""
+    """Return date-matched cached Aviasales ticket records, with partner links when configured."""
     telegram_user(x_telegram_init_data)
     if not TRAVELPAYOUTS_TOKEN:
         raise HTTPException(503, "Travelpayouts API token is not configured")
@@ -192,26 +236,38 @@ def search_flights(
         raise HTTPException(400, "Origin and destination must be valid 3-letter IATA codes")
     if origin == destination:
         raise HTTPException(400, "Origin and destination must be different")
-    if departure_at and (len(departure_at) != 10 or departure_at[4] != "-" or departure_at[7] != "-"):
-        raise HTTPException(400, "departure_at must use YYYY-MM-DD format")
-    if return_at and (len(return_at) != 10 or return_at[4] != "-" or return_at[7] != "-"):
-        raise HTTPException(400, "return_at must use YYYY-MM-DD format")
+    for field_name, value in (("departure_at", departure_at), ("return_at", return_at)):
+        if value:
+            try:
+                from datetime import date
+                date.fromisoformat(value)
+            except ValueError:
+                raise HTTPException(400, f"{field_name} must use YYYY-MM-DD format")
     if departure_at and return_at and return_at < departure_at:
         raise HTTPException(400, "Return date cannot be earlier than departure date")
+
     limit = max(1, min(int(limit), 30))
     params = {
-        "origin": origin, "destination": destination, "currency": currency.lower(),
-        "period_type": "year", "page": 1, "limit": limit,
-        "show_to_affiliates": "true", "sorting": "price", "trip_class": 0,
+        "origin": origin,
+        "destination": destination,
+        "currency": currency.lower(),
+        "departure_at": departure_at or "",
+        "return_at": return_at or "",
+        "one_way": "false" if return_at else "true",
+        "direct": "false",
+        "market": "ru",
+        "limit": 100,
+        "page": 1,
+        "sorting": "price",
     }
-    if departure_at:
-        params["depart_date"] = departure_at
-    if return_at:
-        params["return_date"] = return_at
-    url = "https://api.travelpayouts.com/v2/prices/latest?" + urlencode(params)
-    request = Request(url, headers={"X-Access-Token": TRAVELPAYOUTS_TOKEN, "Accept": "application/json"})
+    params = {key: value for key, value in params.items() if value != ""}
+    url = "https://api.travelpayouts.com/aviasales/v3/prices_for_dates?" + urlencode(params)
+    request = Request(
+        url,
+        headers={"X-Access-Token": TRAVELPAYOUTS_TOKEN, "Accept": "application/json"},
+    )
     try:
-        with urlopen(request, timeout=15) as response:
+        with urlopen(request, timeout=18) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
         if exc.code in (401, 403):
@@ -223,20 +279,79 @@ def search_flights(
         raise HTTPException(502, "Could not connect to Aviasales API")
     except (ValueError, json.JSONDecodeError):
         raise HTTPException(502, "Aviasales returned an invalid response")
-    if payload.get("error"):
-        raise HTTPException(502, "Aviasales API error: " + str(payload.get("error"))[:200])
+
+    if payload.get("error") or payload.get("success") is False:
+        raise HTTPException(502, "Aviasales API error: " + str(payload.get("error") or "request failed")[:200])
+
     records = payload.get("data") or []
     results = []
+    from datetime import datetime
+    from urllib.parse import urljoin
     for item in records:
+        departure_value = item.get("departure_at") or ""
+        return_value = item.get("return_at") or ""
+        try:
+            actual_departure = datetime.fromisoformat(departure_value.replace("Z", "+00:00")).date().isoformat()
+        except (ValueError, TypeError):
+            continue
+        if departure_at and actual_departure != departure_at:
+            continue
+        if return_at:
+            try:
+                actual_return = datetime.fromisoformat(return_value.replace("Z", "+00:00")).date().isoformat()
+            except (ValueError, TypeError):
+                continue
+            if actual_return != return_at:
+                continue
+        elif return_value:
+            # A one-way search must not accidentally show a return itinerary.
+            continue
+
+        raw_link = item.get("link")
+        if not raw_link:
+            continue
+        ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
+        partner_url, is_affiliate = create_aviasales_partner_link(
+            ticket_url,
+            sub_id="easytrip_" + origin.lower() + "_" + destination.lower(),
+        )
         results.append({
-            "origin": item.get("origin"), "destination": item.get("destination"),
-            "depart_date": item.get("depart_date"), "return_date": item.get("return_date"),
-            "price": item.get("value"), "currency": payload.get("currency", currency.lower()),
-            "airline": item.get("airline"), "transfers": item.get("number_of_changes"),
-            "duration": item.get("duration"), "found_at": item.get("found_at"),
-            "actual": bool(item.get("actual")), "expires_at": item.get("expires_at"),
+            "origin": item.get("origin") or origin,
+            "destination": item.get("destination") or destination,
+            "origin_airport": item.get("origin_airport"),
+            "destination_airport": item.get("destination_airport"),
+            "price": item.get("price"),
+            "currency": payload.get("currency", currency.lower()),
+            "airline": item.get("airline"),
+            "flight_number": item.get("flight_number"),
+            "departure_at": departure_value,
+            "return_at": return_value,
+            "transfers": item.get("transfers"),
+            "return_transfers": item.get("return_transfers"),
+            "duration": item.get("duration"),
+            "duration_to": item.get("duration_to"),
+            "duration_back": item.get("duration_back"),
+            "ticket_url": ticket_url,
+            "partner_url": partner_url,
+            "is_affiliate_link": is_affiliate,
+            "is_cached_reference": True,
+            "is_bookable_offer": False,
         })
-    return {"success": bool(payload.get("success", True)), "cached": True, "currency": payload.get("currency", currency.lower()), "results": results, "count": len(results), "marker_configured": bool(TRAVELPAYOUTS_MARKER), "notice": "Цены из кэша Aviasales. Перед покупкой проверьте актуальную стоимость у продавца."}
+
+    results.sort(key=lambda item: float(item.get("price") or 0))
+    results = results[:limit]
+    return {
+        "success": bool(payload.get("success", True)),
+        "cached": True,
+        "cache_window_hours": 48,
+        "currency": payload.get("currency", currency.lower()),
+        "results": results,
+        "count": len(results),
+        "requested_dates": {"departure_at": departure_at, "return_at": return_at},
+        "has_exact_date_match": bool(results),
+        "affiliate_link_configured": bool(TRAVELPAYOUTS_MARKER and TRAVELPAYOUTS_TRS),
+        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Ссылка ведёт на страницу результата/поиска Aviasales; наличие и итоговую цену продавец подтвердит при переходе.",
+    }
 
 
 def yandex_travel_get(path: str, params: dict):
