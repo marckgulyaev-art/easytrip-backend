@@ -25,4 +25,3 @@
 ## Restore selected Aviasales offer deep links
 - Prefer the cached offer deep link for all passenger counts so users land on the selected offer/tariff page.
 - Fall back to a date- and passenger-specific route search only when the API provides no offer link.
-\n## Preserve Aviasales offer and pass adult count\n- Rewrite only the passenger-count suffix in the cached offer route code.\n- Preserve the original itinerary signature and query parameters so the selected offer remains targeted.\n

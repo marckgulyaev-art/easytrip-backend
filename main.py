@@ -309,29 +309,14 @@ def search_flights(
             # A one-way search must not accidentally show a return itinerary.
             continue
 
-        # Keep the exact cached Aviasales offer (including its t= itinerary
-        # signature), but set the passenger count in the route part of the URL.
-        # Travelpayouts documents the final route character as adult count.
+        # Prefer the exact cached Aviasales offer link for every passenger
+        # count. This opens the selected fare/offer page instead of replacing it
+        # with a generic route-results page. Use a route search only when the
+        # API did not provide an offer deep link.
         raw_link = item.get("link")
         if raw_link:
-            from urllib.parse import urlsplit, urlunsplit
             ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
-            parts = urlsplit(ticket_url)
-            path = parts.path
-            match = re.search(r"(/search/)([A-Z0-9]+)$", path)
-            if match:
-                route_code = match.group(2)
-                # The cached route code ends with the passenger-count digit.
-                # Replace only that final digit; preserve the exact t= offer data.
-                if route_code and route_code[-1].isdigit():
-                    route_code = route_code[:-1] + str(adults)
-                    path = match.group(1) + route_code
-                    ticket_url = urlunsplit((parts.scheme, parts.netloc, path, parts.query, parts.fragment))
-                    link_type = "cached_offer_with_passengers"
-                else:
-                    link_type = "cached_offer"
-            else:
-                link_type = "cached_offer"
+            link_type = "cached_offer"
         else:
             from datetime import date as _date
             def ddmm(value):
