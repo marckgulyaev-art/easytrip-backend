@@ -21,3 +21,4 @@
 - When Aviasales does not return an offer URL, build a route-search fallback with the exact requested dates and passenger count; mark it as a fallback rather than a specific cached offer.
 - Return explicit link type and optional outbound/return airline metadata to the Mini App.
 - Keep cached-price and availability limitations explicit.
+\n## Passenger count in Aviasales links\n- For searches with more than one adult, ignore cached offer deep links that default to one passenger and generate a route-search deep link with the selected adult count.\n- Keep exact cached offer links for single-adult searches.\n
