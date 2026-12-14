@@ -15,3 +15,9 @@
 - Aviasales Data API uses cached data (the `prices_for_dates` method documents data from the previous 48 hours).
 - A returned link can lead to an Aviasales result/search page; it does not guarantee that the exact fare is still available or bookable.
 - Live search API access is a separate product with separate eligibility requirements.
+
+## Aviasales offer-link alignment
+- Preserve the offer URL returned by Aviasales Data API and pass it through Travelpayouts Partner Links API when configured.
+- When Aviasales does not return an offer URL, build a route-search fallback with the exact requested dates and passenger count; mark it as a fallback rather than a specific cached offer.
+- Return explicit link type and optional outbound/return airline metadata to the Mini App.
+- Keep cached-price and availability limitations explicit.

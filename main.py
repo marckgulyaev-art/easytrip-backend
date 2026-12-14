@@ -223,6 +223,7 @@ def search_flights(
     departure_at: Optional[str] = None,
     return_at: Optional[str] = None,
     currency: str = "rub",
+    adults: int = 1,
     limit: int = 10,
     x_telegram_init_data: Optional[str] = Header(default=None),
 ):
@@ -247,6 +248,7 @@ def search_flights(
         raise HTTPException(400, "Return date cannot be earlier than departure date")
 
     limit = max(1, min(int(limit), 30))
+    adults = max(1, min(int(adults), 9))
     params = {
         "origin": origin,
         "destination": destination,
@@ -307,10 +309,22 @@ def search_flights(
             # A one-way search must not accidentally show a return itinerary.
             continue
 
+        # Aviasales Data API may return a cached offer deep link. Preserve it
+        # exactly; only fall back to a date-specific route search when absent.
         raw_link = item.get("link")
-        if not raw_link:
-            continue
-        ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
+        if raw_link:
+            ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
+            link_type = "cached_offer"
+        else:
+            from datetime import date as _date
+            def ddmm(value):
+                try:
+                    parsed = _date.fromisoformat(value)
+                    return parsed.strftime("%d%m")
+                except (TypeError, ValueError):
+                    return ""
+            ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + str(adults)
+            link_type = "route_search_fallback"
         partner_url, is_affiliate = create_aviasales_partner_link(
             ticket_url,
             sub_id="easytrip_" + origin.lower() + "_" + destination.lower(),
@@ -323,7 +337,11 @@ def search_flights(
             "price": item.get("price"),
             "currency": payload.get("currency", currency.lower()),
             "airline": item.get("airline"),
+            "airline_name": item.get("airline_name"),
             "flight_number": item.get("flight_number"),
+            "return_airline": item.get("return_airline"),
+            "return_airline_name": item.get("return_airline_name"),
+            "return_flight_number": item.get("return_flight_number"),
             "departure_at": departure_value,
             "return_at": return_value,
             "transfers": item.get("transfers"),
@@ -333,6 +351,7 @@ def search_flights(
             "duration_back": item.get("duration_back"),
             "ticket_url": ticket_url,
             "partner_url": partner_url,
+            "link_type": link_type,
             "is_affiliate_link": is_affiliate,
             "is_cached_reference": True,
             "is_bookable_offer": False,
@@ -350,7 +369,7 @@ def search_flights(
         "requested_dates": {"departure_at": departure_at, "return_at": return_at},
         "has_exact_date_match": bool(results),
         "affiliate_link_configured": bool(TRAVELPAYOUTS_MARKER and TRAVELPAYOUTS_TRS),
-        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Ссылка ведёт на страницу результата/поиска Aviasales; наличие и итоговую цену продавец подтвердит при переходе.",
+        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для предложения используется ссылка из записи Aviasales, если она предоставлена API; в остальных случаях открывается поиск по тем же маршруту и датам. Состав рейса, наличие и итоговую цену необходимо перепроверить на Aviasales.",
     }
 
 
