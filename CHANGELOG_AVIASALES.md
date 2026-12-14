@@ -22,3 +22,6 @@
 - Return explicit link type and optional outbound/return airline metadata to the Mini App.
 - Keep cached-price and availability limitations explicit.
 \n## Passenger count in Aviasales links\n- For searches with more than one adult, ignore cached offer deep links that default to one passenger and generate a route-search deep link with the selected adult count.\n- Keep exact cached offer links for single-adult searches.\n
+## Restore selected Aviasales offer deep links
+- Prefer the cached offer deep link for all passenger counts so users land on the selected offer/tariff page.
+- Fall back to a date- and passenger-specific route search only when the API provides no offer link.

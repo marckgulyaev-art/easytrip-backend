@@ -309,25 +309,24 @@ def search_flights(
             # A one-way search must not accidentally show a return itinerary.
             continue
 
-        # Cached Aviasales Data API deep links do not carry the party size
-        # selected in EasyTrip (they commonly open with one adult). For groups,
-        # always build a route search URL with the requested passenger count.
-        # For a single adult, preserve the exact cached offer deep link.
+        # Prefer the exact cached Aviasales offer link for every passenger
+        # count. This opens the selected fare/offer page instead of replacing it
+        # with a generic route-results page. Use a route search only when the
+        # API did not provide an offer deep link.
         raw_link = item.get("link")
-        from datetime import date as _date
-        def ddmm(value):
-            try:
-                parsed = _date.fromisoformat(value)
-                return parsed.strftime("%d%m")
-            except (TypeError, ValueError):
-                return ""
-        if raw_link and adults == 1:
+        if raw_link:
             ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
             link_type = "cached_offer"
         else:
-            passenger_suffix = str(adults)  # Aviasales requires passenger count as the final code character(s).
-            ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + passenger_suffix
-            link_type = "group_route_search" if adults > 1 else "route_search_fallback"
+            from datetime import date as _date
+            def ddmm(value):
+                try:
+                    parsed = _date.fromisoformat(value)
+                    return parsed.strftime("%d%m")
+                except (TypeError, ValueError):
+                    return ""
+            ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + str(adults)
+            link_type = "route_search_fallback"
         partner_url, is_affiliate = create_aviasales_partner_link(
             ticket_url,
             sub_id="easytrip_" + origin.lower() + "_" + destination.lower(),
