@@ -31,3 +31,4 @@
 - `/api/flights/search` now accepts `adults`, `children`, and `infants` and validates the Aviasales passenger limits.
 - Single-adult searches retain the cached offer deep link. Multi-passenger searches receive an Aviasales route-search deep link containing the adult, child, and infant counts, converted to a Travelpayouts partner link when configured.
 - The cached Data API fare remains an adult-oriented price reference; child and infant fares are not calculated by multiplying the adult cache price.
+
