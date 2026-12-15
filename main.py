@@ -358,17 +358,27 @@ def search_flights(
                 return _date.fromisoformat(value).strftime("%d%m")
             except (TypeError, ValueError):
                 return ""
-        if adults == 1 and children == 0 and infants == 0 and raw_link:
-            ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
+        # Keep two distinct destinations: the cached specific fare (if Aviasales
+        # supplied its ticket deep link) and a passenger-count-aware route search.
+        # A cached fare may be based on one seat; Aviasales must revalidate group pricing.
+        offer_ticket_url = urljoin("https://www.aviasales.ru/", raw_link) if raw_link else ""
+        offer_partner_url, offer_is_affiliate = (create_aviasales_partner_link(
+            offer_ticket_url,
+            sub_id="easytrip_offer_" + origin.lower() + "_" + destination.lower(),
+        ) if offer_ticket_url else ("", False))
+        if adults == 1 and children == 0 and infants == 0 and offer_ticket_url:
+            ticket_url = offer_ticket_url
+            partner_url = offer_partner_url
+            is_affiliate = offer_is_affiliate
             link_type = "cached_offer"
         else:
             passenger_suffix = str(adults) + (str(children) if children else "") + (str(infants) if infants else "")
             ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + passenger_suffix
+            partner_url, is_affiliate = create_aviasales_partner_link(
+                ticket_url,
+                sub_id="easytrip_group_" + origin.lower() + "_" + destination.lower(),
+            )
             link_type = "route_search_party"
-        partner_url, is_affiliate = create_aviasales_partner_link(
-            ticket_url,
-            sub_id="easytrip_" + origin.lower() + "_" + destination.lower(),
-        )
         results.append({
             "origin": item.get("origin") or origin,
             "destination": item.get("destination") or destination,
@@ -391,6 +401,10 @@ def search_flights(
             "duration_back": item.get("duration_back"),
             "ticket_url": ticket_url,
             "partner_url": partner_url,
+            "offer_ticket_url": offer_ticket_url,
+            "offer_partner_url": offer_partner_url,
+            "offer_is_affiliate_link": offer_is_affiliate,
+            "group_search_url": ticket_url if link_type == "route_search_party" else "",
             "link_type": link_type,
             "is_affiliate_link": is_affiliate,
             "is_cached_reference": True,
@@ -409,5 +423,5 @@ def search_flights(
         "requested_dates": {"departure_at": departure_at, "return_at": return_at},
         "has_exact_date_match": bool(results),
         "affiliate_link_configured": bool(TRAVELPAYOUTS_MARKER and TRAVELPAYOUTS_TRS),
-        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для одного взрослого используется ссылка конкретного предложения; для группы открывается поиск по тому же маршруту и датам с переданным количеством взрослых, детей и младенцев. Кэш-цена является ориентиром на взрослого и не рассчитывает детские тарифы; проверь итоговую стоимость на Aviasales.",
+        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для выбранного рейса передаётся ссылка конкретного предложения, если она предоставлена Aviasales; для группы также доступен отдельный поиск с количеством взрослых, детей и младенцев. Кэш-цена не гарантирует доступность мест и итоговую стоимость группы — проверь тариф на Aviasales.",
     }
