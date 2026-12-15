@@ -214,6 +214,40 @@ def create_aviasales_partner_link(destination_url: str, sub_id: str = "easytrip_
     return destination_url, False
 
 
+class OstrovokDeepLinkPayload(BaseModel):
+    destination_url: str
+    city: str
+    checkin: str
+    checkout: str
+    guests: int = 1
+    sub_id: str = "easytrip_ostrovok"
+
+@app.post("/api/ostrovok/deeplink")
+def create_ostrovok_deeplink(payload: OstrovokDeepLinkPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
+    """Create a Travelpayouts deep link to a city/date-specific Ostrovok search page."""
+    telegram_user(x_telegram_init_data)
+    from urllib.parse import urlparse
+    parsed = urlparse(payload.destination_url)
+    if parsed.scheme != "https" or parsed.netloc not in ("ostrovok.ru", "www.ostrovok.ru"):
+        raise HTTPException(400, "Destination must be an Ostrovok HTTPS URL")
+    if not payload.city.strip() or len(payload.city) > 100:
+        raise HTTPException(400, "City is invalid")
+    try:
+        from datetime import date
+        checkin = date.fromisoformat(payload.checkin)
+        checkout = date.fromisoformat(payload.checkout)
+    except ValueError:
+        raise HTTPException(400, "Dates must use YYYY-MM-DD format")
+    if checkout <= checkin:
+        raise HTTPException(400, "Checkout must be later than checkin")
+    if not 1 <= int(payload.guests) <= 20:
+        raise HTTPException(400, "Guests must be between 1 and 20")
+    if not TRAVELPAYOUTS_TOKEN or not TRAVELPAYOUTS_MARKER or not TRAVELPAYOUTS_TRS:
+        return {"destination_url": payload.destination_url, "partner_url": payload.destination_url, "is_affiliate": False, "reason": "Travelpayouts token, marker or TRS is not configured"}
+    partner_url, is_affiliate = create_aviasales_partner_link(payload.destination_url, (payload.sub_id or "easytrip_ostrovok")[:80])
+    return {"destination_url": payload.destination_url, "partner_url": partner_url, "is_affiliate": is_affiliate}
+
+
 @app.get("/api/flights/search")
 def search_flights(
     origin: str,
