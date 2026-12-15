@@ -15,8 +15,6 @@ ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://marckgulyaev-art.github.
 TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
 TRAVELPAYOUTS_MARKER = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
 TRAVELPAYOUTS_TRS = os.getenv("TRAVELPAYOUTS_TRS", "").strip()
-YANDEX_TRAVEL_OAUTH_TOKEN = os.getenv("YANDEX_TRAVEL_OAUTH_TOKEN", "").strip()
-YANDEX_TRAVEL_AFFILIATE_CLID = os.getenv("YANDEX_TRAVEL_AFFILIATE_CLID", "").strip()
 app = FastAPI(title="EasyTrip API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
 
@@ -379,94 +377,3 @@ def search_flights(
         "affiliate_link_configured": bool(TRAVELPAYOUTS_MARKER and TRAVELPAYOUTS_TRS),
         "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для одного взрослого используется ссылка конкретного предложения; для группы открывается поиск по тому же маршруту и датам с переданным количеством взрослых, детей и младенцев. Кэш-цена является ориентиром на взрослого и не рассчитывает детские тарифы; проверь итоговую стоимость на Aviasales.",
     }
-
-
-def yandex_travel_get(path: str, params: dict):
-    """Call Yandex Travel partner API; credentials never leave the backend."""
-    if not YANDEX_TRAVEL_OAUTH_TOKEN:
-        raise HTTPException(503, "Yandex Travel API is not configured. Add YANDEX_TRAVEL_OAUTH_TOKEN in Render Environment.")
-    query = dict(params)
-    if YANDEX_TRAVEL_AFFILIATE_CLID:
-        query["affiliate_clid"] = YANDEX_TRAVEL_AFFILIATE_CLID
-    url = "https://whitelabel.travel.yandex-net.ru" + path + "?" + urlencode(query)
-    request = Request(url, headers={"Authorization": "OAuth " + YANDEX_TRAVEL_OAUTH_TOKEN, "Accept": "application/json"})
-    try:
-        with urlopen(request, timeout=20) as response:
-            return json.loads(response.read().decode("utf-8"))
-    except HTTPError as exc:
-        if exc.code in (401, 403):
-            raise HTTPException(502, "Yandex Travel authorization failed. Check whitelist, OAuth token and API access.")
-        if exc.code == 429:
-            raise HTTPException(503, "Yandex Travel API rate limit reached. Try again later.")
-        raise HTTPException(502, f"Yandex Travel API returned HTTP {exc.code}")
-    except (URLError, TimeoutError):
-        raise HTTPException(502, "Could not connect to Yandex Travel API")
-    except (ValueError, json.JSONDecodeError):
-        raise HTTPException(502, "Yandex Travel returned an invalid response")
-
-
-@app.get("/api/hotels/suggest")
-def suggest_yandex_hotels(q: str, x_telegram_init_data: Optional[str] = Header(default=None)):
-    """Resolve a city/region to Yandex Travel geo_id before searching hotels."""
-    telegram_user(x_telegram_init_data)
-    query = q.strip()
-    if not query or len(query) > 200:
-        raise HTTPException(400, "Search query must contain 1–200 characters")
-    payload = yandex_travel_get("/hotels/suggest/", {"query": query, "region_limit": 10, "hotel_limit": 0})
-    return {"regions": payload.get("regions") or [], "configured": True}
-
-
-@app.get("/api/hotels/search")
-def search_yandex_hotels(
-    geo_id: int, checkin_date: str, checkout_date: str, adults: int = 2,
-    limit: int = 10, order_by: str = "relevance-desc",
-    x_telegram_init_data: Optional[str] = Header(default=None),
-):
-    """Return available Yandex Travel hotel offers for the requested dates."""
-    telegram_user(x_telegram_init_data)
-    import datetime as _dt
-    try:
-        checkin = _dt.date.fromisoformat(checkin_date)
-        checkout = _dt.date.fromisoformat(checkout_date)
-    except ValueError:
-        raise HTTPException(400, "Hotel dates must use YYYY-MM-DD format")
-    if checkout <= checkin:
-        raise HTTPException(400, "Checkout date must be later than check-in date")
-    if not 1 <= adults <= 20:
-        raise HTTPException(400, "Adults must be between 1 and 20")
-    if order_by not in {"relevance-desc", "rating-desc", "price-asc", "price-desc"}:
-        raise HTTPException(400, "Unsupported hotel sort order")
-    params = {
-        "geo_id": int(geo_id), "checkin_date": checkin.isoformat(),
-        "checkout_date": checkout.isoformat(), "adults": adults,
-        "order_by": order_by, "page_limit": max(1, min(int(limit), 30)),
-        "images_limit": 3,
-    }
-    payload = yandex_travel_get("/hotels/search/", params)
-    hotels = []
-    for item in payload.get("hotel_snippets") or []:
-        images = item.get("images") or []
-        image_url = ""
-        if images:
-            image = images[0]
-            template = image.get("url_template", "")
-            sizes = image.get("sizes") or []
-            size = next((x.get("size") for x in sizes if x.get("size") == "XXL"), None) or next((x.get("size") for x in sizes if x.get("size")), "L")
-            image_url = template.replace("%s", size) if template else ""
-        offers = item.get("top_offers") or []
-        offer = offers[0] if offers else {}
-        price = (offer.get("price") or {})
-        location = item.get("location") or {}
-        settlement = location.get("settlement") or {}
-        hotels.append({
-            "hotel_id": str(item.get("hotel_id", "")), "name": item.get("name", "Отель"),
-            "city": settlement.get("name") or location.get("country_name", ""),
-            "address": location.get("address", ""), "stars": item.get("stars"),
-            "rating": item.get("rating"), "reviews": item.get("total_review_count", 0),
-            "image_url": image_url, "price": price.get("value"),
-            "currency": price.get("currency", "RUB"),
-            "meal": (offer.get("meal_type") or {}).get("name"),
-            "cancellation": (offer.get("cancellation") or {}).get("refund_type"),
-            "url": item.get("landing_url", ""),
-        })
-    return {"success": True, "complete": bool(payload.get("complete", False)), "results": hotels, "count": len(hotels), "next_page_token": payload.get("next_page_token"), "notice": "Цены и наличие могут измениться до завершения бронирования на стороне Яндекс Путешествий."}

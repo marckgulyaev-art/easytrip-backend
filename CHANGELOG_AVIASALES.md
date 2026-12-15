@@ -32,3 +32,8 @@
 - Single-adult searches retain the cached offer deep link. Multi-passenger searches receive an Aviasales route-search deep link containing the adult, child, and infant counts, converted to a Travelpayouts partner link when configured.
 - The cached Data API fare remains an adult-oriented price reference; child and infant fares are not calculated by multiplying the adult cache price.
 
+
+## Update — remove Yandex hotel API (2026-12-15)
+- Removed dormant Yandex Travel OAuth configuration and hotel-search endpoints. EasyTrip no longer calls or presents Yandex Travel as a hotel provider.
+- Aviasales search behavior and passenger-aware outbound links remain unchanged.
+- Ostrovok is currently handled through its affiliate handoff in Mini App; no Ostrovok API credentials or live hotel inventory are assumed.
