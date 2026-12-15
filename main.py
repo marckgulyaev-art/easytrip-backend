@@ -224,6 +224,8 @@ def search_flights(
     return_at: Optional[str] = None,
     currency: str = "rub",
     adults: int = 1,
+    children: int = 0,
+    infants: int = 0,
     limit: int = 10,
     x_telegram_init_data: Optional[str] = Header(default=None),
 ):
@@ -249,6 +251,10 @@ def search_flights(
 
     limit = max(1, min(int(limit), 30))
     adults = max(1, min(int(adults), 9))
+    children = max(0, min(int(children), 6))
+    infants = max(0, min(int(infants), 6))
+    if adults + children > 9 or infants > adults:
+        raise HTTPException(400, "Passenger group must have 1-9 adults, up to 6 children, and no more infants than adults")
     params = {
         "origin": origin,
         "destination": destination,
@@ -309,24 +315,24 @@ def search_flights(
             # A one-way search must not accidentally show a return itinerary.
             continue
 
-        # Prefer the exact cached Aviasales offer link for every passenger
-        # count. This opens the selected fare/offer page instead of replacing it
-        # with a generic route-results page. Use a route search only when the
-        # API did not provide an offer deep link.
+        # Aviasales cached offer deep links are for a single cached fare.
+        # For a party, build a route search URL with the documented passenger
+        # suffix: adults + children + infants. This preserves party composition,
+        # while the exact cached offer is retained for a single adult only.
         raw_link = item.get("link")
-        if raw_link:
+        from datetime import date as _date
+        def ddmm(value):
+            try:
+                return _date.fromisoformat(value).strftime("%d%m")
+            except (TypeError, ValueError):
+                return ""
+        if adults == 1 and children == 0 and infants == 0 and raw_link:
             ticket_url = urljoin("https://www.aviasales.ru/", raw_link)
             link_type = "cached_offer"
         else:
-            from datetime import date as _date
-            def ddmm(value):
-                try:
-                    parsed = _date.fromisoformat(value)
-                    return parsed.strftime("%d%m")
-                except (TypeError, ValueError):
-                    return ""
-            ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + str(adults)
-            link_type = "route_search_fallback"
+            passenger_suffix = str(adults) + (str(children) if children else "") + (str(infants) if infants else "")
+            ticket_url = "https://www.aviasales.ru/search/" + origin + ddmm(departure_at) + destination + (ddmm(return_at) if return_at else "") + passenger_suffix
+            link_type = "route_search_party"
         partner_url, is_affiliate = create_aviasales_partner_link(
             ticket_url,
             sub_id="easytrip_" + origin.lower() + "_" + destination.lower(),
@@ -371,7 +377,7 @@ def search_flights(
         "requested_dates": {"departure_at": departure_at, "return_at": return_at},
         "has_exact_date_match": bool(results),
         "affiliate_link_configured": bool(TRAVELPAYOUTS_MARKER and TRAVELPAYOUTS_TRS),
-        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для предложения используется ссылка из записи Aviasales, если она предоставлена API; в остальных случаях открывается поиск по тем же маршруту и датам. Состав рейса, наличие и итоговую цену необходимо перепроверить на Aviasales.",
+        "notice": "Предложения найдены в кэше Aviasales за последние 48 часов. Для одного взрослого используется ссылка конкретного предложения; для группы открывается поиск по тому же маршруту и датам с переданным количеством взрослых, детей и младенцев. Кэш-цена является ориентиром на взрослого и не рассчитывает детские тарифы; проверь итоговую стоимость на Aviasales.",
     }
 
 
