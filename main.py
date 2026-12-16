@@ -262,7 +262,6 @@ def create_partner_deeplink(payload: PartnerDeepLinkPayload, x_telegram_init_dat
     telegram_user(x_telegram_init_data)
     from urllib.parse import urlparse
     allowed_hosts = {
-        "tutu": {"avia.tutu.ru"},
         "yandex": {"travel.yandex.ru"},
         "level": {"level.travel", "www.level.travel"},
         "travelata": {"travelata.ru", "www.travelata.ru"},
