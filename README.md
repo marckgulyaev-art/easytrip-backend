@@ -45,3 +45,9 @@ For automatic Travelpayouts link conversion, configure all three Render variable
 - `TRAVELPAYOUTS_TRS` — numeric project/traffic-source ID subscribed to Aviasales.
 
 If marker or TRS is missing, flight search still returns ordinary Aviasales links, but those links are not guaranteed to track affiliate attribution. The backend flags this in each result (`is_affiliate_link`).
+
+## EasyTrip Passport v2
+
+The Passport API now stores planned trips separately from historical trips, evidence submissions, moderation status, reward grants, and an XP ledger. Historical trips entered manually remain `unverified` and do not award XP or stamps. Evidence is submitted through `POST /api/passport/evidence` and remains `pending` until reviewed. The private review endpoint is `POST /api/admin/passport/evidence/{evidence_id}?decision=verified|rejected`; configure a long random `PASSPORT_REVIEW_TOKEN` in Render and send it in `X-Passport-Review-Token`. Do not expose this token in the Mini App.
+
+GPS coordinates supplied by a browser are treated as claims, not trusted proof. Booking references, photos and Instagram URLs are also queued for review; the app does not request Instagram passwords or claim automatic access to arbitrary Instagram content. Purchase rewards require a trusted partner postback/API integration and are not awarded merely because a user submits a link or receipt. Country stamps and achievement XP are issued server-side and are idempotent.

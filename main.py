@@ -15,6 +15,7 @@ ALLOWED_ORIGINS = os.getenv("ALLOWED_ORIGINS", "https://marckgulyaev-art.github.
 TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
 TRAVELPAYOUTS_MARKER = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
 TRAVELPAYOUTS_TRS = os.getenv("TRAVELPAYOUTS_TRS", "").strip()
+PASSPORT_REVIEW_TOKEN = os.getenv("PASSPORT_REVIEW_TOKEN", "").strip()
 app = FastAPI(title="EasyTrip API", version="0.2.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
 
@@ -32,6 +33,10 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS visited_countries(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, country TEXT NOT NULL, added_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,country))")
         con.execute("CREATE TABLE IF NOT EXISTS favorites(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, destination TEXT NOT NULL, description TEXT DEFAULT '', emoji TEXT DEFAULT '❤️', created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,destination))")
         con.execute("CREATE TABLE IF NOT EXISTS stamps(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, stamp TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,stamp))")
+        con.execute("CREATE TABLE IF NOT EXISTS passport_trips(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, country TEXT NOT NULL, city TEXT DEFAULT '', start_date TEXT, end_date TEXT, trip_type TEXT NOT NULL DEFAULT 'history', status TEXT NOT NULL DEFAULT 'unverified', source TEXT NOT NULL DEFAULT 'manual', notes TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE TABLE IF NOT EXISTS passport_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, evidence_type TEXT NOT NULL, evidence_value TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE TABLE IF NOT EXISTS passport_rewards(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, reward_key TEXT NOT NULL, reward_type TEXT NOT NULL, reward_name TEXT NOT NULL, xp INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,reward_key))")
+        con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -114,6 +119,7 @@ def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
     return {"user":{"id":user["telegram_id"],"first_name":user["first_name"],"last_name":user["last_name"],"username":user["username"]},"xp":xp,"trips":user["trips"],"mission":user["mission"],"visited":countries,"stampList":list(dict.fromkeys(countries+user_stamps(user["telegram_id"]))),"favorites":favs,"level":level_for_xp(xp)}
 @app.post("/api/stamps")
 def add_stamp(payload: dict, x_telegram_init_data: Optional[str]=Header(default=None)):
+    raise HTTPException(410, "Manual stamp issuance is disabled; stamps are earned through verified passport events.")
     u=telegram_user(x_telegram_init_data); stamp=str(payload.get("stamp", "")).strip()
     if not stamp or len(stamp)>100: raise HTTPException(400,"Stamp name is invalid")
     tid=int(u["id"]); upsert_user(u)
@@ -125,6 +131,7 @@ def add_stamp(payload: dict, x_telegram_init_data: Optional[str]=Header(default=
 
 @app.post("/api/mission")
 def mission_progress(x_telegram_init_data: Optional[str]=Header(default=None)):
+    raise HTTPException(410, "Legacy self-reported mission XP is disabled.")
     u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
     with db() as con:
         row=con.execute("SELECT mission FROM users WHERE telegram_id=?",(tid,)).fetchone()
@@ -135,6 +142,7 @@ def mission_progress(x_telegram_init_data: Optional[str]=Header(default=None)):
 
 @app.post("/api/countries")
 def add_country(payload: CountryPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
+    raise HTTPException(410, "Manual country verification is disabled; submit a trip and evidence instead.")
     u=telegram_user(x_telegram_init_data); name=payload.country.strip()
     if not name or len(name)>80: raise HTTPException(400,"Country name is invalid")
     tid=int(u["id"])
@@ -146,6 +154,7 @@ def add_country(payload: CountryPayload, x_telegram_init_data: Optional[str]=Hea
     return {"added":bool(cur.rowcount),"visited":user_countries(tid),"xp":user["xp"],"level":level_for_xp(user["xp"])}
 @app.post("/api/xp")
 def add_xp(xp: int, x_telegram_init_data: Optional[str]=Header(default=None)):
+    raise HTTPException(410, "Client-issued XP is disabled; rewards are granted server-side.")
     u=telegram_user(x_telegram_init_data)
     if xp<0 or xp>500: raise HTTPException(400,"XP amount out of range")
     tid=int(u["id"]); upsert_user(u)
@@ -169,6 +178,132 @@ def delete_favorite(favorite_id: int, x_telegram_init_data: Optional[str]=Header
     u=telegram_user(x_telegram_init_data); tid=int(u["id"])
     with db() as con: cur=con.execute("DELETE FROM favorites WHERE id=? AND telegram_id=?",(favorite_id,tid))
     return {"deleted":bool(cur.rowcount),"favorites":user_favorites(tid)}
+
+
+
+# --- EasyTrip Passport v2: trips, evidence, achievements and server-side rewards ---
+class PassportTripPayload(BaseModel):
+    country: str
+    city: str = ""
+    start_date: Optional[str] = None
+    end_date: Optional[str] = None
+    trip_type: str = "history"  # planned | history
+    notes: str = ""
+
+class PassportEvidencePayload(BaseModel):
+    trip_id: int
+    evidence_type: str  # gps | booking | photo | instagram | purchase
+    evidence_value: str
+    latitude: Optional[float] = None
+    longitude: Optional[float] = None
+
+PASSPORT_STAMPS = {
+    "country_first": ("Первое открытие", "🌍", "Первое подтверждённое посещение страны", 150),
+    "countries_5": ("Коллекционер", "🗺️", "5 подтверждённых стран", 250),
+    "countries_10": ("Путешественник мира", "🌐", "10 подтверждённых стран", 500),
+    "trips_5": ("В дороге", "🧳", "5 подтверждённых поездок", 250),
+    "cities_10": ("Городской исследователь", "🏙️", "10 посещённых городов", 300),
+    "continent_3": ("Три континента", "🌎", "Посещение стран на трёх континентах", 500),
+    "new_year": ("Новый год в пути", "🎆", "Подтверждённая поездка на Новый год", 200),
+    "first_booking": ("Первое бронирование", "🎟️", "Подтверждённая покупка через EasyTrip", 100),
+}
+
+def passport_counts(con, tid):
+    return {
+        "countries": con.execute("SELECT COUNT(DISTINCT country) n FROM passport_trips WHERE telegram_id=? AND status='verified'",(tid,)).fetchone()["n"],
+        "trips": con.execute("SELECT COUNT(*) n FROM passport_trips WHERE telegram_id=? AND status='verified'",(tid,)).fetchone()["n"],
+        "cities": con.execute("SELECT COUNT(DISTINCT city) n FROM passport_trips WHERE telegram_id=? AND status='verified' AND city<>''",(tid,)).fetchone()["n"],
+    }
+
+def grant_passport_reward(con, tid, key, name, xp, reward_type="achievement"):
+    cur=con.execute("INSERT OR IGNORE INTO passport_rewards(telegram_id,reward_key,reward_type,reward_name,xp) VALUES(?,?,?,?,?)",(tid,key,reward_type,name,xp))
+    if cur.rowcount:
+        con.execute("INSERT OR IGNORE INTO passport_xp_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"reward:"+key,xp,name))
+        con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(xp,tid))
+
+def evaluate_passport_rewards(con, tid):
+    counts=passport_counts(con,tid)
+    rules=[("countries_5",counts["countries"]>=5),("countries_10",counts["countries"]>=10),("trips_5",counts["trips"]>=5),("cities_10",counts["cities"]>=10)]
+    for key,ok in rules:
+        if ok:
+            name,_,_,xp=PASSPORT_STAMPS[key]; grant_passport_reward(con,tid,key,name,xp)
+    verified_countries=[r["country"] for r in con.execute("SELECT DISTINCT country FROM passport_trips WHERE telegram_id=? AND status='verified'",(tid,)).fetchall()]
+    for country in verified_countries:
+        name,_,_,xp=PASSPORT_STAMPS["country_first"]
+        grant_passport_reward(con,tid,"country:"+country,"Штамп страны: "+country,xp,"stamp")
+
+@app.get("/api/passport")
+def passport_data(x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
+    with db() as con:
+        evaluate_passport_rewards(con,tid)
+        trips=[dict(r) for r in con.execute("SELECT * FROM passport_trips WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
+        rewards=[dict(r) for r in con.execute("SELECT * FROM passport_rewards WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
+        evidence=[dict(r) for r in con.execute("SELECT e.* FROM passport_evidence e WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
+        counts=passport_counts(con,tid)
+        xp=con.execute("SELECT xp FROM users WHERE telegram_id=?",(tid,)).fetchone()["xp"]
+    return {"trips":trips,"rewards":rewards,"evidence":evidence,"counts":counts,"xp":xp,"level":level_for_xp(xp),"stamp_catalog":[{"key":k,"name":v[0],"icon":v[1],"description":v[2],"xp":v[3]} for k,v in PASSPORT_STAMPS.items()]}
+
+@app.post("/api/passport/trips")
+def create_passport_trip(payload: PassportTripPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
+    country=payload.country.strip(); city=payload.city.strip()
+    if not country or len(country)>100 or len(city)>100: raise HTTPException(400,"Country or city is invalid")
+    if payload.trip_type not in ("planned","history"): raise HTTPException(400,"Invalid trip type")
+    for value in (payload.start_date,payload.end_date):
+        if value:
+            from datetime import date
+            try: date.fromisoformat(value)
+            except ValueError: raise HTTPException(400,"Dates must use YYYY-MM-DD")
+    if payload.start_date and payload.end_date and payload.end_date<payload.start_date: raise HTTPException(400,"End date precedes start date")
+    status="planned" if payload.trip_type=="planned" else "unverified"
+    with db() as con:
+        cur=con.execute("INSERT INTO passport_trips(telegram_id,country,city,start_date,end_date,trip_type,status,source,notes) VALUES(?,?,?,?,?,?,?,?,?)",(tid,country,city,payload.start_date,payload.end_date,payload.trip_type,status,"manual",payload.notes[:500]))
+        row=dict(con.execute("SELECT * FROM passport_trips WHERE id=?",(cur.lastrowid,)).fetchone())
+    return {"trip":row,"message":"Поездка добавлена. Историческая поездка отображается как неподтверждённая и пока не даёт штамп или XP." if status=="unverified" else "Поездка добавлена в планы."}
+
+@app.post("/api/passport/evidence")
+def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
+    if payload.evidence_type not in ("gps","booking","photo","instagram","purchase"): raise HTTPException(400,"Unsupported evidence type")
+    value=payload.evidence_value.strip()
+    if len(value)>2000: raise HTTPException(400,"Evidence is too long")
+    with db() as con:
+        trip=con.execute("SELECT * FROM passport_trips WHERE id=? AND telegram_id=?",(payload.trip_id,tid)).fetchone()
+        if not trip: raise HTTPException(404,"Trip not found")
+        if trip["trip_type"]!="history": raise HTTPException(400,"Evidence can be submitted only for a trip, not a plan")
+        # GPS is recorded as a claim and queued for review; client coordinates alone are not trusted as proof.
+        cur=con.execute("INSERT INTO passport_evidence(trip_id,telegram_id,evidence_type,evidence_value,status) VALUES(?,?,?,?, 'pending')",(payload.trip_id,tid,payload.evidence_type,value))
+        con.execute("UPDATE passport_trips SET status='pending' WHERE id=? AND status<>'verified'",(payload.trip_id,))
+        row=dict(con.execute("SELECT * FROM passport_evidence WHERE id=?",(cur.lastrowid,)).fetchone())
+    return {"evidence":row,"trip_status":"pending","message":"Материал отправлен на проверку. Ссылки Instagram, билеты и фото не подтверждаются автоматически без надёжного источника."}
+
+@app.post("/api/admin/passport/evidence/{evidence_id}")
+def review_passport_evidence(evidence_id: int, decision: str, x_passport_review_token: Optional[str]=Header(default=None)):
+    """Private moderation endpoint. Configure PASSPORT_REVIEW_TOKEN in Render."""
+    if not PASSPORT_REVIEW_TOKEN or not x_passport_review_token or not hmac.compare_digest(PASSPORT_REVIEW_TOKEN,x_passport_review_token):
+        raise HTTPException(403,"Review access denied")
+    if decision not in ("verified","rejected"): raise HTTPException(400,"Decision must be verified or rejected")
+    with db() as con:
+        evidence=con.execute("SELECT * FROM passport_evidence WHERE id=?",(evidence_id,)).fetchone()
+        if not evidence: raise HTTPException(404,"Evidence not found")
+        con.execute("UPDATE passport_evidence SET status=? WHERE id=?",(decision,evidence_id))
+        if decision=="verified":
+            con.execute("UPDATE passport_trips SET status='verified' WHERE id=? AND telegram_id=?",(evidence["trip_id"],evidence["telegram_id"]))
+            tid=evidence["telegram_id"]; trip=con.execute("SELECT country FROM passport_trips WHERE id=?",(evidence["trip_id"],)).fetchone()
+            if trip:
+                grant_passport_reward(con,tid,"country:"+trip["country"],"Штамп страны: "+trip["country"],150,"stamp")
+                evaluate_passport_rewards(con,tid)
+        else:
+            con.execute("UPDATE passport_trips SET status='unverified' WHERE id=? AND telegram_id=? AND NOT EXISTS (SELECT 1 FROM passport_evidence WHERE trip_id=? AND status='pending')",(evidence["trip_id"],evidence["telegram_id"],evidence["trip_id"]))
+    return {"status":decision,"evidence_id":evidence_id}
+
+@app.get("/api/passport/map")
+def passport_map(x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); tid=int(u["id"])
+    with db() as con:
+        rows=[dict(r) for r in con.execute("SELECT country,city,status,trip_type,start_date,end_date FROM passport_trips WHERE telegram_id=?",(tid,))]
+    return {"places":rows}
 
 
 def create_aviasales_partner_link(destination_url: str, sub_id: str = "easytrip_flights"):
