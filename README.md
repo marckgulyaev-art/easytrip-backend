@@ -18,10 +18,8 @@
 - `GET/POST /api/favorites` — избранное
 - `DELETE /api/favorites/{id}` — удалить из избранного
 - `GET /api/flights/search` — поиск кэшированных цен Aviasales (требует Telegram initData)
-- `GET /api/hotels/suggest?q=...` — поиск региона/города в Яндекс Путешествиях
 - `GET /api/hotels/search` — доступные отели и предложения Яндекс Путешествий
 
-Все пользовательские API требуют заголовок `X-Telegram-Init-Data` и проверяют подпись Telegram. Для поиска отелей дополнительно нужен доступ к API партнёрской сети Яндекс Путешествий и переменная `YANDEX_TRAVEL_OAUTH_TOKEN`.
 
 ## Render
 В Render Environment должны быть:
@@ -30,8 +28,6 @@
 - `ALLOWED_ORIGINS` — origin GitHub Pages Mini App, без завершающего `/`
 - `TRAVELPAYOUTS_TOKEN` — API Token Travelpayouts (секрет, только в Render)
 - `TRAVELPAYOUTS_MARKER` — партнёрский marker Aviasales
-- `YANDEX_TRAVEL_OAUTH_TOKEN` — OAuth-токен API партнёрской сети Яндекс Путешествий (секрет, только в Render)
-- `YANDEX_TRAVEL_AFFILIATE_CLID` — affiliate_clid площадки Яндекс Путешествий
 
 В `render.yaml` настроен persistent disk `/var/data` (1 GB). Если тариф Render не поддерживает диск, SQLite будет временной и данные могут потеряться при redeploy.
 
