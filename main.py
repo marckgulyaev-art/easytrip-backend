@@ -271,7 +271,12 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
     with db() as con:
         trip=con.execute("SELECT * FROM passport_trips WHERE id=? AND telegram_id=?",(payload.trip_id,tid)).fetchone()
         if not trip: raise HTTPException(404,"Trip not found")
-        if trip["trip_type"]!="history": raise HTTPException(400,"Evidence can be submitted only for a trip, not a plan")
+        if trip["trip_type"]=="planned":
+            from datetime import date
+            if not trip["end_date"] or date.fromisoformat(trip["end_date"]) > date.today():
+                raise HTTPException(400,"Подтвердить посещение можно после даты окончания поездки")
+        elif trip["trip_type"]!="history":
+            raise HTTPException(400,"Для этой записи нельзя отправить подтверждение")
         # GPS is recorded as a claim and queued for review; client coordinates alone are not trusted as proof.
         cur=con.execute("INSERT INTO passport_evidence(trip_id,telegram_id,evidence_type,evidence_value,status) VALUES(?,?,?,?, 'pending')",(payload.trip_id,tid,payload.evidence_type,value))
         con.execute("UPDATE passport_trips SET status='pending' WHERE id=? AND status<>'verified'",(payload.trip_id,))
