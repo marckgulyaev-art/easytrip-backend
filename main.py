@@ -248,6 +248,41 @@ def create_ostrovok_deeplink(payload: OstrovokDeepLinkPayload, x_telegram_init_d
     return {"destination_url": payload.destination_url, "partner_url": partner_url, "is_affiliate": is_affiliate}
 
 
+
+
+class PartnerDeepLinkPayload(BaseModel):
+    destination_url: str
+    provider: str
+    sub_id: str = "easytrip_partner"
+
+
+@app.post("/api/partner/deeplink")
+def create_partner_deeplink(payload: PartnerDeepLinkPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
+    """Create a tracked Travelpayouts deeplink for an allow-listed provider destination."""
+    telegram_user(x_telegram_init_data)
+    from urllib.parse import urlparse
+    allowed_hosts = {
+        "tutu": {"avia.tutu.ru"},
+        "yandex": {"travel.yandex.ru"},
+        "level": {"level.travel", "www.level.travel"},
+        "travelata": {"travelata.ru", "www.travelata.ru"},
+    }
+    hosts = allowed_hosts.get(payload.provider)
+    parsed = urlparse(payload.destination_url)
+    hostname = (parsed.hostname or "").lower()
+    host_ok = hostname in (hosts or set())
+    if payload.provider == "level":
+        host_ok = hostname == "level.travel" or hostname.endswith(".level.travel")
+    if not hosts or parsed.scheme != "https" or not host_ok:
+        raise HTTPException(400, "Provider or destination URL is not allowed")
+    if len(payload.destination_url) > 2000:
+        raise HTTPException(400, "Destination URL is too long")
+    partner_url, is_affiliate = create_aviasales_partner_link(
+        payload.destination_url, (payload.sub_id or "easytrip_partner")[:80]
+    )
+    return {"destination_url": payload.destination_url, "partner_url": partner_url, "is_affiliate": is_affiliate}
+
+
 @app.get("/api/flights/search")
 def search_flights(
     origin: str,
