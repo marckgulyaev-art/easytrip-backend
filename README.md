@@ -51,3 +51,10 @@ If marker or TRS is missing, flight search still returns ordinary Aviasales link
 The Passport API now stores planned trips separately from historical trips, evidence submissions, moderation status, reward grants, and an XP ledger. Historical trips entered manually remain `unverified` and do not award XP or stamps. Evidence is submitted through `POST /api/passport/evidence` and remains `pending` until reviewed. The private review endpoint is `POST /api/admin/passport/evidence/{evidence_id}?decision=verified|rejected`; configure a long random `PASSPORT_REVIEW_TOKEN` in Render and send it in `X-Passport-Review-Token`. Do not expose this token in the Mini App.
 
 GPS coordinates supplied by a browser are treated as claims, not trusted proof. Booking references, photos and Instagram URLs are also queued for review; the app does not request Instagram passwords or claim automatic access to arbitrary Instagram content. Purchase rewards require a trusted partner postback/API integration and are not awarded merely because a user submits a link or receipt. Country stamps and achievement XP are issued server-side and are idempotent.
+
+
+## Telegram bot menu (Webhook)
+
+The Telegram bot now acts as the entry point to the Mini App. It supports `/start`, `/app`, `/help`, a persistent chat keyboard, and Telegram's Web App menu button. First-time and returning `/start` messages differ. The keyboard includes EasyTrip launch, features, help, profile, and support entries. The profile currently opens the Mini App; a direct profile deep link can be added once frontend routing supports it. The support button transparently reports that the support channel is still being configured.
+
+After deploying an update to the bot menu, call the protected `/telegram/setup-webhook` endpoint again to refresh Telegram's command list and Web App menu button. See `TELEGRAM_WEBHOOK_SETUP.md`.

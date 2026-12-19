@@ -1,35 +1,40 @@
-# Telegram bot webhook setup (EasyTrip)
+# Telegram bot menu and webhook setup (EasyTrip)
 
-The backend now handles only `/start`, `/app`, and `/help`. The travel questionnaire remains in the Mini App; the legacy Telegram ConversationHandler is not used by this webhook.
+The backend handles `/start`, `/app`, `/help`, plus the persistent chat-menu actions. The travel questionnaire remains in the Mini App; the legacy Telegram ConversationHandler is not used.
+
+## Bot experience
+
+- First `/start`: welcome message, persistent keyboard, and Telegram's bottom Web App menu button.
+- Repeated `/start`: short “С возвращением” message.
+- `/app`: inline button to open EasyTrip.
+- `/help`: help text and commands.
+- Persistent keyboard: “Открыть EasyTrip”, “Возможности”, “Помощь”, “Мой профиль”, “Поддержка”.
+- “Мой профиль” points users to the profile/passport section inside the Mini App; it currently opens the app's main URL.
+- “Поддержка” honestly reports that the support channel is still being configured; no support account or admin chat ID has been invented.
 
 ## Render environment variables
 
-Keep the existing `BOT_TOKEN` value unchanged. Add/set:
+Keep the existing `BOT_TOKEN` value unchanged. Configure:
 
 - `MINI_APP_URL` = `https://marckgulyaev-art.github.io/easytrip-miniapp/`
-- `TELEGRAM_WEBHOOK_URL` = `https://YOUR-RENDER-SERVICE.onrender.com/telegram/webhook` (replace with the actual service hostname)
+- `TELEGRAM_WEBHOOK_URL` = `https://YOUR-RENDER-SERVICE.onrender.com/telegram/webhook`
 - `TELEGRAM_WEBHOOK_SECRET` = a random secret of at least 32 characters
 - `TELEGRAM_WEBHOOK_SETUP_TOKEN` = a separate random admin secret
 
-Generate two different secrets locally with Python:
+Do not send secrets in chat or commit them to GitHub.
 
-```python
-import secrets
-print(secrets.token_urlsafe(32))
-print(secrets.token_urlsafe(32))
+## Apply after deployment
+
+1. Deploy the updated backend. Existing webhook delivery continues during the deploy.
+2. Call the protected setup endpoint again to refresh Telegram's command list and Web App menu button. Use PowerShell:
+
+```powershell
+$setupToken = Read-Host "Вставь TELEGRAM_WEBHOOK_SETUP_TOKEN из Render"
+$headers = @{"X-Webhook-Setup-Token" = $setupToken}
+Invoke-RestMethod -Method Post -Uri "https://YOUR-RENDER-SERVICE.onrender.com/telegram/setup-webhook" -Headers $headers
 ```
 
-Do not send either secret in chat or commit them to GitHub.
-
-## Safe cutover sequence
-
-1. Deploy this backend change while the existing local bot polling process is still available. Do not call the setup endpoint yet.
-2. Check `https://YOUR-RENDER-SERVICE.onrender.com/health` returns `{"status":"ok","service":"EasyTrip API"}`.
-3. Stop the local bot process (`Ctrl+C`). Polling and webhook must not run simultaneously for the same bot token.
-4. Register the webhook by sending an empty POST request to `/telegram/setup-webhook` with header `X-Webhook-Setup-Token: <TELEGRAM_WEBHOOK_SETUP_TOKEN>`.
-5. Test `/start`, `/app`, and `/help` in a private Telegram chat.
-
-If the webhook test fails, remove the webhook with Telegram's `deleteWebhook` method (do not drop pending updates), then restart the local polling bot. Do not delete or rotate `BOT_TOKEN`.
+3. Test `/start`, `/app`, `/help` and the persistent keyboard in a private Telegram chat.
 
 ## Security
 

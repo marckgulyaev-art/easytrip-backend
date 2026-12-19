@@ -41,6 +41,7 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS passport_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, evidence_type TEXT NOT NULL, evidence_value TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE TABLE IF NOT EXISTS passport_rewards(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, reward_key TEXT NOT NULL, reward_type TEXT NOT NULL, reward_name TEXT NOT NULL, xp INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,reward_key))")
         con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
+        con.execute("CREATE TABLE IF NOT EXISTS bot_users(chat_id INTEGER PRIMARY KEY, first_name TEXT DEFAULT '', username TEXT DEFAULT '', started_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -137,29 +138,89 @@ def telegram_api(method: str, payload: dict):
     return result
 
 
-def send_mini_app_message(chat_id: int, text: str, remove_keyboard: bool = False):
-    if remove_keyboard:
-        telegram_api("sendMessage", {
-            "chat_id": chat_id,
-            "text": "Меню EasyTrip обновлено. Теперь приложение открывается одной кнопкой.",
-            "reply_markup": {"remove_keyboard": True},
-        })
-    telegram_api("sendMessage", {
+def main_menu_keyboard():
+    """Persistent Telegram chat keyboard for common EasyTrip actions."""
+    return {
+        "keyboard": [
+            [{"text": "🌍 Открыть EasyTrip"}],
+            [{"text": "📖 Возможности"}, {"text": "❓ Помощь"}],
+            [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка"}],
+        ],
+        "resize_keyboard": True,
+        "is_persistent": True,
+        "input_field_placeholder": "Выберите действие в меню EasyTrip",
+    }
+
+
+def mini_app_inline_button():
+    return {"inline_keyboard": [[{
+        "text": "🌍 Открыть EasyTrip",
+        "web_app": {"url": MINI_APP_URL},
+    }]]}
+
+
+def send_mini_app_message(chat_id: int, text: str, include_menu: bool = True):
+    # Telegram permits only one reply_markup type per message. The persistent
+    # reply keyboard is attached to welcome/help messages; the direct Web App
+    # launch remains available through setChatMenuButton and /app inline button.
+    payload = {
         "chat_id": chat_id,
         "text": text,
-        "reply_markup": {
-            "inline_keyboard": [[{
-                "text": "🌍 Открыть EasyTrip",
-                "web_app": {"url": MINI_APP_URL},
-            }]]
-        },
+        "reply_markup": main_menu_keyboard() if include_menu else mini_app_inline_button(),
         "disable_web_page_preview": True,
-    })
+    }
+    telegram_api("sendMessage", payload)
+
+
+def register_bot_commands_and_menu():
+    """Keep Telegram's command picker and chat menu aligned with the Mini App."""
+    telegram_api("setMyCommands", {"commands": [
+        {"command": "start", "description": "Приветствие и главное меню"},
+        {"command": "app", "description": "Открыть EasyTrip"},
+        {"command": "help", "description": "Помощь и возможности EasyTrip"},
+    ]})
+    telegram_api("setChatMenuButton", {"menu_button": {
+        "type": "web_app",
+        "text": "Открыть EasyTrip",
+        "web_app": {"url": MINI_APP_URL},
+    }})
+
+
+def save_bot_user(chat_id: int, user: dict):
+    with db() as con:
+        existing = con.execute("SELECT chat_id FROM bot_users WHERE chat_id=?", (chat_id,)).fetchone()
+        con.execute(
+            "INSERT INTO bot_users(chat_id,first_name,username) VALUES(?,?,?) "
+            "ON CONFLICT(chat_id) DO UPDATE SET first_name=excluded.first_name, "
+            "username=excluded.username,last_seen_at=CURRENT_TIMESTAMP",
+            (chat_id, user.get("first_name", ""), user.get("username", "")),
+        )
+    return existing is None
+
+
+FEATURES_TEXT = (
+    "🌍 Возможности EasyTrip\n\n"
+    "✈️ Поиск авиабилетов и вариантов перелёта\n"
+    "🏨 Подбор отелей\n"
+    "🗺️ Планирование путешествий и маршрутов по городам\n"
+    "❤️ Сохранение интересных мест и маршрутов\n"
+    "🛂 Цифровой паспорт путешественника, штампы и достижения\n\n"
+    "Все основные функции доступны внутри Mini App."
+)
+
+HELP_TEXT = (
+    "❓ Помощь EasyTrip\n\n"
+    "🌍 Откройте приложение кнопкой ниже или через постоянное меню внизу чата.\n\n"
+    "/start — приветствие и главное меню\n"
+    "/app — открыть приложение\n"
+    "/help — помощь и список возможностей\n\n"
+    "Анкета и планирование путешествия находятся внутри Mini App."
+)
 
 
 @app.post("/telegram/webhook")
 async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_token: Optional[str] = Header(default=None)):
-    """Handle only /start, /app and /help; all travel planning stays in Mini App."""
+    """Handle EasyTrip commands and persistent menu actions; planning stays in Mini App."""
     if not TELEGRAM_WEBHOOK_SECRET or not hmac.compare_digest(
         x_telegram_bot_api_secret_token or "", TELEGRAM_WEBHOOK_SECRET
     ):
@@ -178,32 +239,50 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
         return {"ok": True, "ignored": True}
 
     text = (message.get("text") or "").strip()
-    if not text.startswith("/"):
-        return {"ok": True, "ignored": True}
-
-    command = text.split()[0].split("@", 1)[0].lower()
     chat_id = chat.get("id")
-    if not chat_id:
+    if not chat_id or not text:
         return {"ok": True, "ignored": True}
+    user = message.get("from") or {}
+
+    if text.startswith("/"):
+        command = text.split()[0].split("@", 1)[0].lower()
+    else:
+        command = {
+            "🌍 Открыть EasyTrip": "/app",
+            "📖 Возможности": "/features",
+            "❓ Помощь": "/help",
+            "👤 Мой профиль": "/profile",
+            "💬 Поддержка": "/support",
+        }.get(text, "")
 
     if command == "/start":
-        reply = (
-            "🌍 Добро пожаловать в EasyTrip!\n\n"
-            "Планируйте путешествия, находите авиабилеты и отели, "
-            "сохраняйте маршруты и собирайте штампы в цифровом паспорте.\n\n"
-            "Нажмите кнопку ниже, чтобы открыть приложение."
-        )
+        is_new = await asyncio.to_thread(save_bot_user, int(chat_id), user)
+        if is_new:
+            reply = (
+                "🌍 Добро пожаловать в EasyTrip!\n\n"
+                "Я помогу спланировать путешествие: найти авиабилеты и отели, "
+                "собрать маршрут и сохранить интересные места.\n\n"
+                "Откройте приложение — всё планирование находится внутри EasyTrip."
+            )
+        else:
+            reply = (
+                "🌍 С возвращением в EasyTrip!\n\n"
+                "Готовы к новому путешествию? Продолжим планирование в приложении."
+            )
         await asyncio.to_thread(send_mini_app_message, int(chat_id), reply, True)
     elif command == "/app":
-        await asyncio.to_thread(send_mini_app_message, int(chat_id), "Откройте EasyTrip:")
-    elif command == "/help":
-        help_text = (
-            "🌍 EasyTrip — сервис для планирования путешествий.\n\n"
-            "/start — приветствие и запуск приложения\n"
-            "/app — открыть EasyTrip\n"
-            "/help — помощь"
-        )
-        await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": help_text})
+        await asyncio.to_thread(send_mini_app_message, int(chat_id), "🌍 Откройте EasyTrip:", False)
+    elif command in ("/help", "/features", "/profile"):
+        help_text = HELP_TEXT if command == "/help" else FEATURES_TEXT
+        if command == "/profile":
+            help_text = "👤 Ваш профиль и цифровой паспорт доступны внутри EasyTrip. Откройте приложение, чтобы посмотреть свои данные."
+        await asyncio.to_thread(send_mini_app_message, int(chat_id), help_text, True)
+    elif command == "/support":
+        await asyncio.to_thread(telegram_api, "sendMessage", {
+            "chat_id": int(chat_id),
+            "text": "💬 Канал поддержки EasyTrip пока настраивается. Если возникла проблема с приложением, напишите, что именно не работает, и мы добавим удобный способ связи в следующем обновлении.",
+            "reply_markup": main_menu_keyboard(),
+        })
 
     return {"ok": True}
 
@@ -228,7 +307,8 @@ def setup_telegram_webhook(x_webhook_setup_token: Optional[str] = Header(default
         "allowed_updates": ["message"],
         "drop_pending_updates": False,
     })
-    return {"ok": True, "webhook_registered": bool(result.get("ok"))}
+    register_bot_commands_and_menu()
+    return {"ok": True, "webhook_registered": bool(result.get("ok")), "commands_configured": True, "menu_button_configured": True}
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); user=upsert_user(u); countries=user_countries(user["telegram_id"]); xp=user["xp"]
