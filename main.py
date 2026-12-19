@@ -1,7 +1,7 @@
-import os, json, hmac, hashlib, time, sqlite3, logging
+import os, json, hmac, hashlib, time, sqlite3, logging, asyncio
 from urllib.parse import parse_qsl
 from typing import Optional
-from fastapi import FastAPI, HTTPException, Header
+from fastapi import FastAPI, HTTPException, Header, Request as FastAPIRequest
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 from urllib.parse import urlencode
@@ -16,7 +16,11 @@ TRAVELPAYOUTS_TOKEN = os.getenv("TRAVELPAYOUTS_TOKEN", "").strip()
 TRAVELPAYOUTS_MARKER = os.getenv("TRAVELPAYOUTS_MARKER", "").strip()
 TRAVELPAYOUTS_TRS = os.getenv("TRAVELPAYOUTS_TRS", "").strip()
 PASSPORT_REVIEW_TOKEN = os.getenv("PASSPORT_REVIEW_TOKEN", "").strip()
-app = FastAPI(title="EasyTrip API", version="0.2.0")
+TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
+TELEGRAM_WEBHOOK_SETUP_TOKEN = os.getenv("TELEGRAM_WEBHOOK_SETUP_TOKEN", "").strip()
+TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
+MINI_APP_URL = os.getenv("MINI_APP_URL", "https://marckgulyaev-art.github.io/easytrip-miniapp/").strip()
+app = FastAPI(title="EasyTrip API", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
 
 def db():
@@ -112,6 +116,119 @@ class FavoritePayload(BaseModel): destination: str; description: str = ""; emoji
 
 @app.get("/health")
 def health(): return {"status":"ok","service":"EasyTrip API"}
+
+
+def telegram_api(method: str, payload: dict):
+    """Call Telegram Bot API without logging tokens or message contents."""
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN is not configured")
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/{method}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = Request(url, data=body, headers={"Content-Type": "application/json"}, method="POST")
+    try:
+        with urlopen(request, timeout=10) as response:
+            result = json.loads(response.read().decode("utf-8"))
+    except (HTTPError, URLError, TimeoutError) as exc:
+        logger.warning("Telegram API request failed: method=%s error_type=%s", method, type(exc).__name__)
+        raise RuntimeError("Telegram API request failed") from exc
+    if not result.get("ok"):
+        logger.warning("Telegram API returned an unsuccessful response: method=%s", method)
+        raise RuntimeError("Telegram API returned an unsuccessful response")
+    return result
+
+
+def send_mini_app_message(chat_id: int, text: str, remove_keyboard: bool = False):
+    if remove_keyboard:
+        telegram_api("sendMessage", {
+            "chat_id": chat_id,
+            "text": "Меню EasyTrip обновлено. Теперь приложение открывается одной кнопкой.",
+            "reply_markup": {"remove_keyboard": True},
+        })
+    telegram_api("sendMessage", {
+        "chat_id": chat_id,
+        "text": text,
+        "reply_markup": {
+            "inline_keyboard": [[{
+                "text": "🌍 Открыть EasyTrip",
+                "web_app": {"url": MINI_APP_URL},
+            }]]
+        },
+        "disable_web_page_preview": True,
+    })
+
+
+@app.post("/telegram/webhook")
+async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_token: Optional[str] = Header(default=None)):
+    """Handle only /start, /app and /help; all travel planning stays in Mini App."""
+    if not TELEGRAM_WEBHOOK_SECRET or not hmac.compare_digest(
+        x_telegram_bot_api_secret_token or "", TELEGRAM_WEBHOOK_SECRET
+    ):
+        raise HTTPException(403, "Invalid webhook secret")
+
+    try:
+        update = await request.json()
+    except Exception as exc:
+        raise HTTPException(400, "Invalid Telegram update") from exc
+
+    message = update.get("message") or update.get("edited_message")
+    if not isinstance(message, dict):
+        return {"ok": True, "ignored": True}
+    chat = message.get("chat") or {}
+    if chat.get("type") != "private":
+        return {"ok": True, "ignored": True}
+
+    text = (message.get("text") or "").strip()
+    if not text.startswith("/"):
+        return {"ok": True, "ignored": True}
+
+    command = text.split()[0].split("@", 1)[0].lower()
+    chat_id = chat.get("id")
+    if not chat_id:
+        return {"ok": True, "ignored": True}
+
+    if command == "/start":
+        reply = (
+            "🌍 Добро пожаловать в EasyTrip!\n\n"
+            "Планируйте путешествия, находите авиабилеты и отели, "
+            "сохраняйте маршруты и собирайте штампы в цифровом паспорте.\n\n"
+            "Нажмите кнопку ниже, чтобы открыть приложение."
+        )
+        await asyncio.to_thread(send_mini_app_message, int(chat_id), reply, True)
+    elif command == "/app":
+        await asyncio.to_thread(send_mini_app_message, int(chat_id), "Откройте EasyTrip:")
+    elif command == "/help":
+        help_text = (
+            "🌍 EasyTrip — сервис для планирования путешествий.\n\n"
+            "/start — приветствие и запуск приложения\n"
+            "/app — открыть EasyTrip\n"
+            "/help — помощь"
+        )
+        await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": help_text})
+
+    return {"ok": True}
+
+
+@app.post("/telegram/setup-webhook")
+def setup_telegram_webhook(x_webhook_setup_token: Optional[str] = Header(default=None)):
+    """One-time protected endpoint to register this backend as the bot webhook."""
+    if not TELEGRAM_WEBHOOK_SETUP_TOKEN or not hmac.compare_digest(
+        x_webhook_setup_token or "", TELEGRAM_WEBHOOK_SETUP_TOKEN
+    ):
+        raise HTTPException(403, "Invalid webhook setup token")
+    if not BOT_TOKEN:
+        raise HTTPException(503, "BOT_TOKEN is not configured")
+    if not TELEGRAM_WEBHOOK_SECRET or len(TELEGRAM_WEBHOOK_SECRET) < 32:
+        raise HTTPException(503, "TELEGRAM_WEBHOOK_SECRET must contain at least 32 characters")
+    if not TELEGRAM_WEBHOOK_URL.startswith("https://"):
+        raise HTTPException(503, "TELEGRAM_WEBHOOK_URL must be an HTTPS URL")
+
+    result = telegram_api("setWebhook", {
+        "url": TELEGRAM_WEBHOOK_URL,
+        "secret_token": TELEGRAM_WEBHOOK_SECRET,
+        "allowed_updates": ["message"],
+        "drop_pending_updates": False,
+    })
+    return {"ok": True, "webhook_registered": bool(result.get("ok"))}
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); user=upsert_user(u); countries=user_countries(user["telegram_id"]); xp=user["xp"]
