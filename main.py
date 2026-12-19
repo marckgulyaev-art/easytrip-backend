@@ -19,6 +19,7 @@ PASSPORT_REVIEW_TOKEN = os.getenv("PASSPORT_REVIEW_TOKEN", "").strip()
 TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
 TELEGRAM_WEBHOOK_SETUP_TOKEN = os.getenv("TELEGRAM_WEBHOOK_SETUP_TOKEN", "").strip()
 TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
+TELEGRAM_BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "TravelloXBot").strip().lstrip("@")
 MINI_APP_URL = os.getenv("MINI_APP_URL", "https://marckgulyaev-art.github.io/easytrip-miniapp/").strip()
 app = FastAPI(title="EasyTrip API", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
@@ -42,6 +43,7 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS passport_rewards(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, reward_key TEXT NOT NULL, reward_type TEXT NOT NULL, reward_name TEXT NOT NULL, xp INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,reward_key))")
         con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE TABLE IF NOT EXISTS bot_users(chat_id INTEGER PRIMARY KEY, first_name TEXT DEFAULT '', username TEXT DEFAULT '', started_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE TABLE IF NOT EXISTS bot_referrals(invited_id INTEGER PRIMARY KEY, inviter_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -145,6 +147,7 @@ def main_menu_keyboard():
             [{"text": "🌍 Открыть EasyTrip"}],
             [{"text": "📖 Возможности"}, {"text": "❓ Помощь"}],
             [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка"}],
+            [{"text": "🤝 Пригласить друга"}],
         ],
         "resize_keyboard": True,
         "is_persistent": True,
@@ -178,6 +181,8 @@ def register_bot_commands_and_menu():
         {"command": "start", "description": "Приветствие и главное меню"},
         {"command": "app", "description": "Открыть EasyTrip"},
         {"command": "help", "description": "Помощь и возможности EasyTrip"},
+        {"command": "profile", "description": "Мой профиль и цифровой паспорт"},
+        {"command": "referral", "description": "Пригласить друга"},
     ]})
     telegram_api("setChatMenuButton", {"menu_button": {
         "type": "web_app",
@@ -198,23 +203,94 @@ def save_bot_user(chat_id: int, user: dict):
     return existing is None
 
 
+def save_referral(invited_id: int, inviter_id: int):
+    """Attribute a new bot user to their inviter once; ignore self-referrals."""
+    if not inviter_id or invited_id == inviter_id:
+        return False
+    with db() as con:
+        cur = con.execute(
+            "INSERT OR IGNORE INTO bot_referrals(invited_id, inviter_id) VALUES(?,?)",
+            (invited_id, inviter_id),
+        )
+        return cur.rowcount > 0
+
+
+def referral_summary(user_id: int):
+    with db() as con:
+        row = con.execute(
+            "SELECT COUNT(*) AS total FROM bot_referrals WHERE inviter_id=?", (user_id,)
+        ).fetchone()
+    total = int(row["total"] or 0)
+    link = f"https://t.me/{TELEGRAM_BOT_USERNAME}?start=ref_{user_id}"
+    return total, link
+
+
+def profile_message(user: dict):
+    user_id = int(user.get("id") or 0)
+    first_name = user.get("first_name") or "путешественник"
+    with db() as con:
+        trips = con.execute(
+            "SELECT COUNT(*) AS n FROM passport_trips WHERE telegram_id=?", (user_id,)
+        ).fetchone()["n"]
+        verified = con.execute(
+            "SELECT COUNT(*) AS n FROM passport_trips WHERE telegram_id=? AND status='verified'", (user_id,)
+        ).fetchone()["n"]
+        stamps = con.execute("SELECT COUNT(*) AS n FROM stamps WHERE telegram_id=?", (user_id,)).fetchone()["n"]
+        favorites = con.execute("SELECT COUNT(*) AS n FROM favorites WHERE telegram_id=?", (user_id,)).fetchone()["n"]
+        account = con.execute("SELECT xp FROM users WHERE telegram_id=?", (user_id,)).fetchone()
+    xp = int(account["xp"]) if account else 0
+    invited, link = referral_summary(user_id)
+    return (
+        f"👤 Профиль EasyTrip\n\n"
+        f"Привет, {first_name}! Здесь собраны твои путешествия и достижения.\n\n"
+        f"🛂 Цифровой паспорт\n"
+        f"• Поездок в паспорте: {trips}\n"
+        f"• Подтверждено поездок: {verified}\n"
+        f"• Штампов: {stamps}\n"
+        f"• Сохранённых мест: {favorites}\n"
+        f"⭐ Опыт: {xp} XP\n"
+        f"🤝 Приглашено друзей: {invited}\n\n"
+        "Открой EasyTrip, чтобы посмотреть паспорт, управлять маршрутами, "
+        "сохранять места и продолжать собирать достижения.\n\n"
+        f"Твоя ссылка-приглашение: {link}"
+    )
+
+
 FEATURES_TEXT = (
     "🌍 Возможности EasyTrip\n\n"
-    "✈️ Поиск авиабилетов и вариантов перелёта\n"
-    "🏨 Подбор отелей\n"
-    "🗺️ Планирование путешествий и маршрутов по городам\n"
-    "❤️ Сохранение интересных мест и маршрутов\n"
-    "🛂 Цифровой паспорт путешественника, штампы и достижения\n\n"
-    "Все основные функции доступны внутри Mini App."
+    "✈️ Авиабилеты — подбирайте варианты перелёта и переходите к бронированию у партнёров.\n"
+    "🏨 Отели — находите варианты размещения для поездки.\n"
+    "🗺️ Маршруты — планируйте путешествия по одному или нескольким городам, "
+    "собирайте интересные места и продумывайте программу.\n"
+    "❤️ Избранное — сохраняйте места и идеи, к которым хотите вернуться.\n"
+    "🛂 Цифровой паспорт — добавляйте поездки, подтверждайте путешествия и собирайте штампы.\n"
+    "⭐ Достижения — получайте опыт и открывайте новые уровни путешественника.\n"
+    "🤝 Приглашения — делитесь EasyTrip с друзьями по своей ссылке.\n\n"
+    "Все основные функции доступны внутри Mini App. Нажмите «Открыть EasyTrip» в меню ниже."
 )
 
 HELP_TEXT = (
     "❓ Помощь EasyTrip\n\n"
-    "🌍 Откройте приложение кнопкой ниже или через постоянное меню внизу чата.\n\n"
+    "🌍 Как начать\n"
+    "1. Нажмите «Открыть EasyTrip» внизу чата.\n"
+    "2. Пройдите анкету и укажите направление, даты, бюджет и предпочтения.\n"
+    "3. Изучите предложенные варианты и составьте план путешествия.\n\n"
+    "✈️ Авиабилеты и 🏨 отели\n"
+    "Выберите нужный раздел в приложении, задайте параметры поиска и сравните доступные предложения. "
+    "Бронирование выполняется на стороне соответствующего партнёра.\n\n"
+    "🗺️ Планирование маршрута\n"
+    "Добавляйте города и интересные места, сохраняйте идеи и возвращайтесь к ним позже.\n\n"
+    "🛂 Цифровой паспорт\n"
+    "В разделе паспорта можно вести историю поездок, отправлять подтверждения и собирать штампы и достижения.\n\n"
+    "👤 Профиль и 🤝 приглашения\n"
+    "Откройте пункты «Мой профиль» или «Пригласить друга» в меню бота.\n\n"
+    "Команды бота:\n"
     "/start — приветствие и главное меню\n"
     "/app — открыть приложение\n"
-    "/help — помощь и список возможностей\n\n"
-    "Анкета и планирование путешествия находятся внутри Mini App."
+    "/profile — мой профиль и цифровой паспорт\n"
+    "/referral — персональная ссылка-приглашение\n"
+    "/help — эта инструкция\n\n"
+    "Если что-то не работает, напишите в поддержку и укажите, что произошло и на каком шаге."
 )
 
 
@@ -253,10 +329,19 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
             "❓ Помощь": "/help",
             "👤 Мой профиль": "/profile",
             "💬 Поддержка": "/support",
+            "🤝 Пригласить друга": "/referral",
         }.get(text, "")
 
     if command == "/start":
         is_new = await asyncio.to_thread(save_bot_user, int(chat_id), user)
+        start_parts = text.split(maxsplit=1)
+        start_payload = start_parts[1].strip() if len(start_parts) > 1 else ""
+        if is_new and start_payload.startswith("ref_"):
+            try:
+                inviter_id = int(start_payload[4:])
+                await asyncio.to_thread(save_referral, int(chat_id), inviter_id)
+            except (TypeError, ValueError):
+                logger.info("Ignored malformed referral payload")
         if is_new:
             reply = (
                 "🌍 Добро пожаловать в EasyTrip!\n\n"
@@ -272,11 +357,23 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
         await asyncio.to_thread(send_mini_app_message, int(chat_id), reply, True)
     elif command == "/app":
         await asyncio.to_thread(send_mini_app_message, int(chat_id), "🌍 Откройте EasyTrip:", False)
-    elif command in ("/help", "/features", "/profile"):
-        help_text = HELP_TEXT if command == "/help" else FEATURES_TEXT
-        if command == "/profile":
-            help_text = "👤 Ваш профиль и цифровой паспорт доступны внутри EasyTrip. Откройте приложение, чтобы посмотреть свои данные."
-        await asyncio.to_thread(send_mini_app_message, int(chat_id), help_text, True)
+    elif command in ("/help", "/features", "/profile", "/referral"):
+        if command == "/help":
+            reply = HELP_TEXT
+        elif command == "/features":
+            reply = FEATURES_TEXT
+        elif command == "/profile":
+            reply = profile_message(user)
+        else:
+            invited, link = referral_summary(int(chat_id))
+            reply = (
+                "🤝 Приглашай друзей в EasyTrip!\n\n"
+                "Отправь свою персональную ссылку друзьям. Когда новый пользователь впервые запустит бота по ней, приглашение будет учтено.\n\n"
+                f"👥 Приглашено друзей: {invited}\n\n"
+                f"Твоя ссылка:\n{link}\n\n"
+                "Пока приглашения учитываются для статистики. Бонусы и награды подключим отдельно, когда определим правила программы."
+            )
+        await asyncio.to_thread(send_mini_app_message, int(chat_id), reply, True)
     elif command == "/support":
         await asyncio.to_thread(telegram_api, "sendMessage", {
             "chat_id": int(chat_id),
