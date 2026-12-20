@@ -148,13 +148,19 @@ def telegram_api(method: str, payload: dict):
     return result
 
 
+def support_mini_app_url():
+    """Open Mini App directly on the support screen without changing the base URL."""
+    separator = "&" if "?" in MINI_APP_URL else "?"
+    return f"{MINI_APP_URL}{separator}startapp=support"
+
+
 def main_menu_keyboard():
     """Persistent Telegram chat keyboard for common EasyTrip actions."""
     return {
         "keyboard": [
             [{"text": "🌍 Открыть EasyTrip"}],
             [{"text": "📖 Возможности"}, {"text": "❓ Помощь"}],
-            [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка"}],
+            [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка", "web_app": {"url": support_mini_app_url()}}],
             [{"text": "🤝 Пригласить друга"}],
         ],
         "resize_keyboard": True,
@@ -422,8 +428,16 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     elif command == "/support":
         await asyncio.to_thread(telegram_api, "sendMessage", {
             "chat_id": int(chat_id),
-            "text": "💬 Чтобы обратиться в поддержку EasyTrip, откройте приложение → Профиль → Помощь / оператор и отправьте обращение. Ответ придёт сюда в Telegram.",
-            "reply_markup": main_menu_keyboard(),
+            "text": (
+                "💬 Поддержка EasyTrip\n\n"
+                "Нажмите кнопку ниже — откроется сразу раздел поддержки. "
+                "Вы сможете отправить обращение и посмотреть историю ответов.\n\n"
+                "Ответ оператора придёт в этот Telegram-чат."
+            ),
+            "reply_markup": {"inline_keyboard": [[{
+                "text": "💬 Открыть поддержку EasyTrip",
+                "web_app": {"url": support_mini_app_url()},
+            }]]},
         })
 
     return {"ok": True}
