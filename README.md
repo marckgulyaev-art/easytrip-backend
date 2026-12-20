@@ -67,3 +67,12 @@ After deploying an update to the bot menu, call the protected `/telegram/setup-w
 - Repeated visits to the same destination do not earn repeated destination rewards. Navigation actions are limited to one reward per action per UTC day.
 - Purchases are intentionally not rewarded by clicks or user-submitted receipts. Partner purchase postbacks are not yet integrated, so purchase XP/Coins remain disabled until a trusted provider confirmation is implemented.
 - The event endpoint authenticates the Telegram user and allow-lists event names. As with any client-reported engagement event, it is not proof of a real booking or physical visit; passport verification remains a separate moderated workflow.
+
+
+## EasyTrip Support
+
+- Mini App support center: `POST /api/support/tickets` creates a ticket for the authenticated Telegram user; `GET /api/support/tickets` returns that user's latest tickets.
+- Configure `EASYTRIP_SUPPORT_CHAT_ID` in Render with the ID of a private operator group.
+- Add `@TravelloXBot` to the group and send `/supportid@TravelloXBot` to display the group's numeric ID.
+- After setting the ID in Render and redeploying, new tickets are posted to the group. An operator replies to the original ticket message; the bot relays the reply to the user's private Telegram chat.
+- Until the group ID is configured, tickets are safely stored but cannot be forwarded to an operator.
