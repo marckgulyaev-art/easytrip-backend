@@ -52,6 +52,10 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(telegram_id, id DESC)")
         con.execute("CREATE TABLE IF NOT EXISTS support_ticket_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, message TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_support_replies_ticket ON support_ticket_replies(ticket_id, id)")
+        # Map every message posted to the support group (ticket + customer follow-ups)
+        # back to its ticket, so operators can reply to any turn in the conversation.
+        con.execute("CREATE TABLE IF NOT EXISTS support_ticket_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, chat_message_id INTEGER NOT NULL UNIQUE, source TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket ON support_ticket_messages(ticket_id, chat_message_id)")
         con.execute("CREATE TABLE IF NOT EXISTS club_redemptions(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, item_key TEXT NOT NULL, item_name TEXT NOT NULL, coins_spent INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,item_key))")
         con.execute("CREATE TABLE IF NOT EXISTS coin_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
 @app.on_event("startup")
@@ -344,9 +348,14 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
         if original_id and text and not text.startswith("/"):
             with db() as con:
                 ticket = con.execute(
-                    "SELECT id,telegram_id FROM support_tickets WHERE support_chat_message_id=?",
+                    "SELECT t.id,t.telegram_id FROM support_ticket_messages m JOIN support_tickets t ON t.id=m.ticket_id WHERE m.chat_message_id=?",
                     (int(original_id),),
                 ).fetchone()
+                if not ticket:
+                    ticket = con.execute(
+                        "SELECT id,telegram_id FROM support_tickets WHERE support_chat_message_id=?",
+                        (int(original_id),),
+                    ).fetchone()
                 # Fallback for tickets created before the message-id mapping was saved.
                 if not ticket:
                     original_text = (reply_to.get("text") or reply_to.get("caption") or "")
@@ -373,6 +382,47 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     if not chat_id or not text:
         return {"ok": True, "ignored": True}
     user = message.get("from") or {}
+
+    # Route a customer's reply to a quoted EasyTrip operator message back to the
+    # same ticket. Telegram includes the quoted bot message in reply_to_message.
+    reply_to_private = message.get("reply_to_message") or {}
+    quoted_text = (reply_to_private.get("text") or reply_to_private.get("caption") or "")
+    ticket_match = re.search(r"Ответ поддержки EasyTrip по обращению\s*№\s*(\d+)", quoted_text, re.IGNORECASE)
+    if ticket_match and text and not text.startswith("/"):
+        ticket_id = int(ticket_match.group(1))
+        with db() as con:
+            ticket = con.execute(
+                "SELECT id,telegram_id,support_chat_message_id FROM support_tickets WHERE id=? AND telegram_id=?",
+                (ticket_id, int(chat_id)),
+            ).fetchone()
+        if not ticket:
+            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось найти это обращение. Откройте EasyTrip → Профиль → Помощь / оператор и отправьте новое сообщение."})
+            return {"ok": True, "support_followup": "ticket_not_found"}
+        if not EASYTRIP_SUPPORT_CHAT_ID or not ticket["support_chat_message_id"]:
+            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось доставить сообщение оператору. Попробуйте позже или отправьте новое обращение из приложения."})
+            return {"ok": True, "support_followup": "support_chat_unavailable"}
+        try:
+            forwarded = await asyncio.to_thread(
+                telegram_api,
+                "sendMessage",
+                {
+                    "chat_id": int(EASYTRIP_SUPPORT_CHAT_ID),
+                    "reply_to_message_id": int(ticket["support_chat_message_id"]),
+                    "text": f"💬 Дополнение пользователя к обращению №{ticket_id}:\n\n{text}",
+                    "disable_web_page_preview": True,
+                },
+            )
+            forwarded_id = (forwarded.get("result") or {}).get("message_id")
+            with db() as con:
+                con.execute("INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'user')", (ticket_id, int(chat_id), text))
+                if forwarded_id:
+                    con.execute("INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'user')", (ticket_id, int(forwarded_id)))
+                con.execute("UPDATE support_tickets SET status='in_progress' WHERE id=?", (ticket_id,))
+            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": f"✅ Ваше сообщение добавлено к обращению №{ticket_id}. Ответ оператора придёт сюда."})
+        except Exception:
+            logger.exception("Failed to forward customer follow-up for ticket %s", ticket_id)
+            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось отправить сообщение оператору. Попробуйте ещё раз чуть позже."})
+        return {"ok": True, "support_followup": True}
 
     if text.startswith("/"):
         command = text.split()[0].split("@", 1)[0].lower()
@@ -504,6 +554,8 @@ def create_support_ticket(payload: SupportTicketPayload, x_telegram_init_data: O
         message_id = (sent.get("result") or {}).get("message_id")
         with db() as con:
             con.execute("UPDATE support_tickets SET support_chat_message_id=?, status='in_progress' WHERE id=?", (message_id, ticket_id))
+            if message_id:
+                con.execute("INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'ticket')", (ticket_id, int(message_id)))
         return {"ok": True, "ticket_id": ticket_id, "status": "sent", "message": "Обращение отправлено оператору. Ответ придёт сюда в Telegram."}
     except Exception:
         logger.exception("Failed to forward support ticket %s", ticket_id)
