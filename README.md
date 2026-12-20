@@ -58,3 +58,12 @@ GPS coordinates supplied by a browser are treated as claims, not trusted proof. 
 The Telegram bot now acts as the entry point to the Mini App. It supports `/start`, `/app`, `/help`, a persistent chat keyboard, and Telegram's Web App menu button. First-time and returning `/start` messages differ. The keyboard includes EasyTrip launch, features, help, profile, and support entries. The profile currently opens the Mini App; a direct profile deep link can be added once frontend routing supports it. The support button transparently reports that the support channel is still being configured.
 
 After deploying an update to the bot menu, call the protected `/telegram/setup-webhook` endpoint again to refresh Telegram's command list and Web App menu button. See `TELEGRAM_WEBHOOK_SETUP.md`.
+
+## Gamification v3 — XP, Travel Coins and quests
+
+- `POST /api/gamification/event` records an allow-listed app action using Telegram `initData`; rewards are granted on the server and deduplicated by user/action/period or unique destination.
+- `/api/profile` now returns `coins` and `gamification.daily` / `gamification.weekly` quest progress.
+- Daily and weekly quest completion grants its XP and Travel Coins once per UTC period. Daily reset is 00:00 UTC; weekly reset is Monday 00:00 UTC.
+- Repeated visits to the same destination do not earn repeated destination rewards. Navigation actions are limited to one reward per action per UTC day.
+- Purchases are intentionally not rewarded by clicks or user-submitted receipts. Partner purchase postbacks are not yet integrated, so purchase XP/Coins remain disabled until a trusted provider confirmation is implemented.
+- The event endpoint authenticates the Telegram user and allow-lists event names. As with any client-reported engagement event, it is not proof of a real booking or physical visit; passport verification remains a separate moderated workflow.

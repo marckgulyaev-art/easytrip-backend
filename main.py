@@ -44,6 +44,9 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE TABLE IF NOT EXISTS bot_users(chat_id INTEGER PRIMARY KEY, first_name TEXT DEFAULT '', username TEXT DEFAULT '', started_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE TABLE IF NOT EXISTS bot_referrals(invited_id INTEGER PRIMARY KEY, inviter_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE TABLE IF NOT EXISTS gamification_events(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', xp INTEGER NOT NULL DEFAULT 0, coins INTEGER NOT NULL DEFAULT 0, period_day TEXT NOT NULL, period_week TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_game_events_user_day ON gamification_events(telegram_id,period_day,action)")
+        con.execute("CREATE TABLE IF NOT EXISTS user_wallets(telegram_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0)")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -406,11 +409,102 @@ def setup_telegram_webhook(x_webhook_setup_token: Optional[str] = Header(default
     })
     register_bot_commands_and_menu()
     return {"ok": True, "webhook_registered": bool(result.get("ok")), "commands_configured": True, "menu_button_configured": True}
+# --- Server-authoritative engagement rewards and quests ---
+from datetime import datetime, timezone
+from collections import Counter
+
+GAME_RULES = {
+    "app_open": (10, 5, "first_daily"),
+    "home_explore": (3, 1, "daily"),
+    "passport_open": (3, 1, "daily"),
+    "profile_open": (3, 1, "daily"),
+    "trip_open": (3, 1, "daily"),
+    "wizard_start": (10, 5, "daily"),
+    "questionnaire_done": (40, 20, "once"),
+    "recommendations_view": (10, 5, "daily"),
+    "flight_open": (10, 5, "daily"),
+    "hotel_open": (10, 5, "daily"),
+    "destination_details": (10, 5, "target_once"),
+    "destination_saved": (25, 12, "target_once"),
+    "collection_saved": (35, 18, "daily"),
+    "wishlist_add": (15, 7, "target_once"),
+    "catalog_open": (5, 2, "daily"),
+    "country_view": (10, 5, "target_once"),
+    "map_open": (5, 2, "daily"),
+    "map_country_click": (3, 1, "target_once"),
+    "evidence_submit": (5, 2, "target_once"),
+}
+
+class GameEventPayload(BaseModel):
+    action: str
+    target: str = ""
+
+def build_gamification(events):
+    today=datetime.now(timezone.utc).date()
+    day=today.isoformat()
+    week=today.strftime("%G-W%V")
+    daily=[e for e in events if e["period_day"]==day]
+    weekly=[e for e in events if e["period_week"]==week]
+    def distinct(rows, action):
+        return len({(r["target"] or r["action"]) for r in rows if r["action"]==action})
+    daily_quests=[
+        {"key":"daily_views","title":"Изучи 3 новых направления","progress":min(3,distinct(daily,"country_view")),"goal":3,"xp":50,"coins":20},
+        {"key":"daily_saves","title":"Сохрани 2 направления","progress":min(2,distinct(daily,"destination_saved")),"goal":2,"xp":40,"coins":15},
+        {"key":"daily_plan","title":"Заверши подбор путешествия","progress":min(1,sum(1 for e in daily if e["action"]=="questionnaire_done")),"goal":1,"xp":50,"coins":20},
+    ]
+    weekly_quests=[
+        {"key":"weekly_views","title":"Изучи 5 разных направлений","progress":min(5,distinct(weekly,"country_view")),"goal":5,"xp":150,"coins":50},
+        {"key":"weekly_saves","title":"Сохрани 5 направлений","progress":min(5,distinct(weekly,"destination_saved")),"goal":5,"xp":100,"coins":35},
+        {"key":"weekly_collections","title":"Сохрани 3 подборки","progress":min(3,sum(1 for e in weekly if e["action"]=="collection_saved")),"goal":3,"xp":150,"coins":50},
+        {"key":"weekly_search","title":"Открой поиск билетов и отелей","progress":int(any(e["action"]=="flight_open" for e in weekly))+int(any(e["action"]=="hotel_open" for e in weekly)),"goal":2,"xp":100,"coins":35},
+    ]
+    return {"daily":daily_quests,"weekly":weekly_quests,"daily_reset":"00:00 UTC","weekly_reset":"Monday 00:00 UTC"}
+
+@app.post("/api/gamification/event")
+def record_game_event(payload: GameEventPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
+    action=payload.action.strip(); target=payload.target.strip()[:120]
+    if action not in GAME_RULES: raise HTTPException(400,"Unsupported gamification event")
+    xp,coins,mode=GAME_RULES[action]
+    now=datetime.now(timezone.utc); day=now.date().isoformat(); week=now.strftime("%G-W%V")
+    if mode=="once": suffix="once"
+    elif mode=="target_once":
+        if not target: raise HTTPException(400,"This event requires a target")
+        suffix=target.casefold()
+    elif mode=="first_daily": suffix=day
+    else: suffix=day
+    event_key=f"{action}:{suffix}"
+    with db() as con:
+        cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,event_key,action,target,xp,coins,day,week))
+        if cur.rowcount:
+            con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(xp,tid))
+            con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
+            con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(coins,tid))
+        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
+        quests=build_gamification(events)
+        for period_name, quest_list, period_value in (("day",quests["daily"],day),("week",quests["weekly"],week)):
+            for quest in quest_list:
+                if quest["progress"] >= quest["goal"]:
+                    reward_key=f"quest_reward:{period_name}:{period_value}:{quest['key']}"
+                    reward_cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,reward_key,"quest_reward",quest["key"],quest["xp"],quest["coins"],day,week))
+                    if reward_cur.rowcount:
+                        con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(quest["xp"],tid))
+                        con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(quest["coins"],tid))
+        account=con.execute("SELECT xp FROM users WHERE telegram_id=?",(tid,)).fetchone()
+        wallet=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()
+        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
+    return {"added":bool(cur.rowcount),"xp":account["xp"],"coins":wallet["coins"],"level":level_for_xp(account["xp"]),"gamification":build_gamification(events)}
+
+
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); user=upsert_user(u); countries=user_countries(user["telegram_id"]); xp=user["xp"]
     favs=user_favorites(user["telegram_id"])
-    return {"user":{"id":user["telegram_id"],"first_name":user["first_name"],"last_name":user["last_name"],"username":user["username"]},"xp":xp,"trips":user["trips"],"mission":user["mission"],"visited":countries,"stampList":list(dict.fromkeys(countries+user_stamps(user["telegram_id"]))),"favorites":favs,"level":level_for_xp(xp)}
+    with db() as con:
+        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(user["telegram_id"],))
+        coins=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(user["telegram_id"],)).fetchone()["coins"]
+        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(user["telegram_id"],))]
+    return {"user":{"id":user["telegram_id"],"first_name":user["first_name"],"last_name":user["last_name"],"username":user["username"]},"xp":xp,"coins":coins,"trips":user["trips"],"mission":user["mission"],"visited":countries,"stampList":list(dict.fromkeys(countries+user_stamps(user["telegram_id"]))),"favorites":favs,"level":level_for_xp(xp),"gamification":build_gamification(events)}
 @app.post("/api/stamps")
 def add_stamp(payload: dict, x_telegram_init_data: Optional[str]=Header(default=None)):
     raise HTTPException(410, "Manual stamp issuance is disabled; stamps are earned through verified passport events.")
