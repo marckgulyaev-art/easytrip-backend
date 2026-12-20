@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, time, sqlite3, logging, asyncio
+import os, json, hmac, hashlib, time, sqlite3, logging, asyncio, re
 from urllib.parse import parse_qsl
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Request as FastAPIRequest
@@ -335,7 +335,19 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
         original_id = reply_to.get("message_id")
         if original_id and text and not text.startswith("/"):
             with db() as con:
-                ticket = con.execute("SELECT id,telegram_id FROM support_tickets WHERE support_chat_message_id=?", (int(original_id),)).fetchone()
+                ticket = con.execute(
+                    "SELECT id,telegram_id FROM support_tickets WHERE support_chat_message_id=?",
+                    (int(original_id),),
+                ).fetchone()
+                # Fallback for tickets created before the message-id mapping was saved.
+                if not ticket:
+                    original_text = (reply_to.get("text") or reply_to.get("caption") or "")
+                    match = re.search(r"EasyTrip\s*[—-]\s*обращение\s*№\s*(\d+)", original_text, re.IGNORECASE)
+                    if match:
+                        ticket = con.execute(
+                            "SELECT id,telegram_id FROM support_tickets WHERE id=?",
+                            (int(match.group(1)),),
+                        ).fetchone()
                 if ticket:
                     try:
                         telegram_api("sendMessage", {"chat_id": int(ticket["telegram_id"]), "text": f"💬 Ответ поддержки EasyTrip по обращению №{ticket['id']}:\n\n{text}"})
@@ -343,6 +355,8 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
                         telegram_api("sendMessage", {"chat_id": int(chat_id), "text": f"✅ Ответ по обращению №{ticket['id']} отправлен пользователю."})
                     except Exception:
                         logger.exception("Failed to relay support reply for ticket %s", ticket["id"])
+                else:
+                    logger.warning("Support group reply did not match a ticket: reply_message_id=%s", original_id)
         return {"ok": True, "support_group": True}
     if chat.get("type") != "private":
         return {"ok": True, "ignored": True}
