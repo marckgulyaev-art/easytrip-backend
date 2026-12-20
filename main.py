@@ -323,7 +323,10 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     text = (message.get("text") or "").strip()
     chat_id = chat.get("id")
     # One-time helper: reveal the current group ID so it can be added to Render.
-    if chat.get("type") in ("group", "supergroup") and text.split()[0].split("@", 1)[0].lower() == "/supportid":
+    # Telegram also sends non-text updates (stickers, photos, joins, etc.);
+    # never index split()[0] until a non-empty command token is available.
+    group_command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
+    if chat.get("type") in ("group", "supergroup") and group_command == "/supportid":
         await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": f"🛠 ID этой группы: {chat_id}\nДобавь это значение в Render → EASYTRIP_SUPPORT_CHAT_ID."})
         return {"ok": True, "support_group_id": True}
     # Replies in the private operator group are relayed to the original user.
