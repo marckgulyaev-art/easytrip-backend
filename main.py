@@ -47,6 +47,8 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS gamification_events(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', xp INTEGER NOT NULL DEFAULT 0, coins INTEGER NOT NULL DEFAULT 0, period_day TEXT NOT NULL, period_week TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE INDEX IF NOT EXISTS idx_game_events_user_day ON gamification_events(telegram_id,period_day,action)")
         con.execute("CREATE TABLE IF NOT EXISTS user_wallets(telegram_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0)")
+        con.execute("CREATE TABLE IF NOT EXISTS club_redemptions(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, item_key TEXT NOT NULL, item_name TEXT NOT NULL, coins_spent INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,item_key))")
+        con.execute("CREATE TABLE IF NOT EXISTS coin_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -480,6 +482,8 @@ def record_game_event(payload: GameEventPayload, x_telegram_init_data: Optional[
             con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(xp,tid))
             con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
             con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(coins,tid))
+            if coins:
+                con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"event:"+event_key,coins,"Награда за активность: "+action))
         events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
         quests=build_gamification(events)
         for period_name, quest_list, period_value in (("day",quests["daily"],day),("week",quests["weekly"],week)):
@@ -490,11 +494,53 @@ def record_game_event(payload: GameEventPayload, x_telegram_init_data: Optional[
                     if reward_cur.rowcount:
                         con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(quest["xp"],tid))
                         con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(quest["coins"],tid))
+                        if quest["coins"]:
+                            con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"quest:"+reward_key,quest["coins"],"Выполнено задание: "+quest["title"]))
         account=con.execute("SELECT xp FROM users WHERE telegram_id=?",(tid,)).fetchone()
         wallet=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()
         events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
     return {"added":bool(cur.rowcount),"xp":account["xp"],"coins":wallet["coins"],"level":level_for_xp(account["xp"]),"gamification":build_gamification(events)}
 
+
+# --- EasyTrip Club: redeemable in-app digital rewards ---
+CLUB_ITEMS = {
+    "passport_frame_gold": {"name":"Коллекционный значок «Золотой исследователь»", "description":"Цифровая награда, которая навсегда останется в твоей коллекции EasyTrip Club.", "coins":50, "icon":"🏅", "category":"Значки"},
+    "badge_world_explorer": {"name":"Значок «Исследователь мира»", "description":"Коллекционная награда за активность в EasyTrip.", "coins":100, "icon":"🌍", "category":"Значки"},
+    "passport_theme_ocean": {"name":"Карточка «Морской маршрут»", "description":"Тематическая цифровая карточка в твоей коллекции наград.", "coins":150, "icon":"🌊", "category":"Коллекция"},
+}
+
+@app.get("/api/club")
+def club_data(x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
+    with db() as con:
+        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
+        wallet=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()
+        owned=[dict(r) for r in con.execute("SELECT item_key,item_name,coins_spent,created_at FROM club_redemptions WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
+        ledger=[dict(r) for r in con.execute("SELECT amount,reason,created_at FROM coin_ledger WHERE telegram_id=? ORDER BY id DESC LIMIT 50",(tid,))]
+    xp=int(user["xp"])
+    tiers=[("Explorer",0),("Traveler",500),("Adventurer",1500),("Voyager",3500),("Elite",7000)]
+    status=max((name for name,threshold in tiers if xp>=threshold),key=lambda n: next(t for t in tiers if t[0]==n)[1])
+    return {"coins":wallet["coins"],"xp":xp,"status":status,"items":[{"key":k,**v,"owned":any(x["item_key"]==k for x in owned)} for k,v in CLUB_ITEMS.items()],"owned":owned,"ledger":ledger,"partner_rewards_available":False}
+
+class ClubRedeemPayload(BaseModel):
+    item_key: str
+
+@app.post("/api/club/redeem")
+def club_redeem(payload: ClubRedeemPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
+    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
+    item=CLUB_ITEMS.get(payload.item_key)
+    if not item: raise HTTPException(404,"Награда не найдена")
+    with db() as con:
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
+        existing=con.execute("SELECT id FROM club_redemptions WHERE telegram_id=? AND item_key=?",(tid,payload.item_key)).fetchone()
+        if existing: raise HTTPException(409,"Эта награда уже получена")
+        cur=con.execute("UPDATE user_wallets SET coins=coins-? WHERE telegram_id=? AND coins>=?",(item["coins"],tid,item["coins"]))
+        if not cur.rowcount: raise HTTPException(409,"Недостаточно Travel Coins")
+        con.execute("INSERT INTO club_redemptions(telegram_id,item_key,item_name,coins_spent) VALUES(?,?,?,?)",(tid,payload.item_key,item["name"],item["coins"]))
+        con.execute("INSERT INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"redeem:"+payload.item_key,-item["coins"],"Покупка награды: "+item["name"]))
+        balance=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()["coins"]
+    return {"ok":True,"coins":balance,"item":item["name"],"message":"Награда добавлена в коллекцию EasyTrip Club."}
 
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
