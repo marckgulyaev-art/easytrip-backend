@@ -50,6 +50,8 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS user_wallets(telegram_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0)")
         con.execute("CREATE TABLE IF NOT EXISTS support_tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', support_chat_message_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, answered_at TEXT)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(telegram_id, id DESC)")
+        con.execute("CREATE TABLE IF NOT EXISTS support_ticket_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, message TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_support_replies_ticket ON support_ticket_replies(ticket_id, id)")
         con.execute("CREATE TABLE IF NOT EXISTS club_redemptions(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, item_key TEXT NOT NULL, item_name TEXT NOT NULL, coins_spent INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,item_key))")
         con.execute("CREATE TABLE IF NOT EXISTS coin_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
 @app.on_event("startup")
@@ -357,6 +359,7 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
                 if ticket:
                     try:
                         telegram_api("sendMessage", {"chat_id": int(ticket["telegram_id"]), "text": f"💬 Ответ поддержки EasyTrip по обращению №{ticket['id']}:\n\n{text}"})
+                        con.execute("INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'operator')", (int(ticket["id"]), int(ticket["telegram_id"]), text))
                         con.execute("UPDATE support_tickets SET status='answered', answered_at=CURRENT_TIMESTAMP WHERE id=?", (int(ticket["id"]),))
                         telegram_api("sendMessage", {"chat_id": int(chat_id), "text": f"✅ Ответ по обращению №{ticket['id']} отправлен пользователю."})
                     except Exception:
@@ -511,6 +514,8 @@ def list_support_tickets(x_telegram_init_data: Optional[str] = Header(default=No
     user = telegram_user(x_telegram_init_data)
     with db() as con:
         rows = [dict(r) for r in con.execute("SELECT id,category,message,status,created_at,answered_at FROM support_tickets WHERE telegram_id=? ORDER BY id DESC LIMIT 20", (int(user["id"]),))]
+        for row in rows:
+            row["replies"] = [dict(reply) for reply in con.execute("SELECT message,source,created_at FROM support_ticket_replies WHERE ticket_id=? AND telegram_id=? ORDER BY id ASC", (int(row["id"]), int(user["id"]))) ]
     for row in rows:
         row["category_name"] = SUPPORT_CATEGORIES.get(row["category"], "Другое")
     return {"tickets": rows}
