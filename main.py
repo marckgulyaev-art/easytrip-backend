@@ -47,6 +47,8 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS bot_referrals(invited_id INTEGER PRIMARY KEY, inviter_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE TABLE IF NOT EXISTS gamification_events(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', xp INTEGER NOT NULL DEFAULT 0, coins INTEGER NOT NULL DEFAULT 0, period_day TEXT NOT NULL, period_week TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE INDEX IF NOT EXISTS idx_game_events_user_day ON gamification_events(telegram_id,period_day,action)")
+        con.execute("CREATE TABLE IF NOT EXISTS gamification_unique_rewards(telegram_id INTEGER NOT NULL, action TEXT NOT NULL, target_key TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(telegram_id,action,target_key))")
+        con.execute("INSERT OR IGNORE INTO gamification_unique_rewards(telegram_id,action,target_key) SELECT DISTINCT telegram_id,action,LOWER(target) FROM gamification_events WHERE action IN ('destination_details','destination_saved','wishlist_add','country_view','map_country_click','evidence_submit') AND target<>''")
         con.execute("CREATE TABLE IF NOT EXISTS user_wallets(telegram_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0)")
         con.execute("CREATE TABLE IF NOT EXISTS support_tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', support_chat_message_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, answered_at TEXT)")
         con.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(telegram_id, id DESC)")
@@ -680,18 +682,28 @@ def record_game_event(payload: GameEventPayload, x_telegram_init_data: Optional[
     if mode=="once": suffix="once"
     elif mode=="target_once":
         if not target: raise HTTPException(400,"This event requires a target")
-        suffix=target.casefold()
+        # Keep a per-week progress event so weekly quests can count the same
+        # destination again in a new week, but grant the personal reward once.
+        suffix=f"{week}:{target.casefold()}"
     elif mode=="first_daily": suffix=day
     else: suffix=day
     event_key=f"{action}:{suffix}"
     with db() as con:
-        cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,event_key,action,target,xp,coins,day,week))
-        if cur.rowcount:
-            con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(xp,tid))
-            con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
-            con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(coins,tid))
-            if coins:
-                con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"event:"+event_key,coins,"Награда за активность: "+action))
+        con.execute("BEGIN IMMEDIATE")
+        grant_xp=grant_coins=0
+        if mode=="target_once":
+            unique=con.execute("INSERT OR IGNORE INTO gamification_unique_rewards(telegram_id,action,target_key) VALUES(?,?,?)",(tid,action,target.casefold()))
+            if unique.rowcount:
+                grant_xp,grant_coins=xp,coins
+        else:
+            grant_xp,grant_coins=xp,coins
+        cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,event_key,action,target,grant_xp,grant_coins,day,week))
+        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
+        if cur.rowcount and (grant_xp or grant_coins):
+            con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(grant_xp,tid))
+            con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(grant_coins,tid))
+            if grant_coins:
+                con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"event:"+event_key,grant_coins,"Награда за активность: "+action))
         events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
         quests=build_gamification(events)
         for period_name, quest_list, period_value in (("day",quests["daily"],day),("week",quests["weekly"],week)):
@@ -741,14 +753,17 @@ def club_redeem(payload: ClubRedeemPayload, x_telegram_init_data: Optional[str]=
     with db() as con:
         con.execute("BEGIN IMMEDIATE")
         con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
-        existing=con.execute("SELECT id FROM club_redemptions WHERE telegram_id=? AND item_key=?",(tid,payload.item_key)).fetchone()
-        if existing: raise HTTPException(409,"Эта награда уже получена")
+        existing=con.execute("SELECT id,item_name,coins_spent,created_at FROM club_redemptions WHERE telegram_id=? AND item_key=?",(tid,payload.item_key)).fetchone()
+        if existing:
+            balance=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()["coins"]
+            return {"ok":True,"already_owned":True,"coins":balance,"coins_spent":0,"item":existing["item_name"],"message":"Эта награда уже находится в твоей коллекции."}
         cur=con.execute("UPDATE user_wallets SET coins=coins-? WHERE telegram_id=? AND coins>=?",(item["coins"],tid,item["coins"]))
         if not cur.rowcount: raise HTTPException(409,"Недостаточно Travel Coins")
         con.execute("INSERT INTO club_redemptions(telegram_id,item_key,item_name,coins_spent) VALUES(?,?,?,?)",(tid,payload.item_key,item["name"],item["coins"]))
         con.execute("INSERT INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"redeem:"+payload.item_key,-item["coins"],"Покупка награды: "+item["name"]))
         balance=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()["coins"]
-    return {"ok":True,"coins":balance,"item":item["name"],"message":"Награда добавлена в коллекцию EasyTrip Club."}
+        owned=con.execute("SELECT item_key,item_name,coins_spent,created_at FROM club_redemptions WHERE telegram_id=? ORDER BY created_at DESC",(tid,)).fetchall()
+    return {"ok":True,"already_owned":False,"coins":balance,"coins_spent":item["coins"],"item_key":payload.item_key,"item":item["name"],"owned":[dict(r) for r in owned],"message":"Награда добавлена в коллекцию EasyTrip Club."}
 
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
