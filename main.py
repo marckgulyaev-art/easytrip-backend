@@ -561,6 +561,52 @@ def create_support_ticket(payload: SupportTicketPayload, x_telegram_init_data: O
         logger.exception("Failed to forward support ticket %s", ticket_id)
         return {"ok": True, "ticket_id": ticket_id, "status": "saved", "message": "Обращение сохранено, но не удалось доставить его в чат поддержки. Попробуйте позже."}
 
+class SupportTicketReplyPayload(BaseModel):
+    message: str
+
+@app.post("/api/support/tickets/{ticket_id}/replies")
+def create_support_ticket_reply(ticket_id: int, payload: SupportTicketReplyPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
+    """Allow the authenticated ticket owner to continue the conversation from Mini App."""
+    user = telegram_user(x_telegram_init_data)
+    telegram_id = int(user["id"])
+    message = payload.message.strip()
+    if len(message) < 1 or len(message) > 2000:
+        raise HTTPException(400, "Сообщение должно содержать от 1 до 2000 символов")
+    with db() as con:
+        ticket = con.execute(
+            "SELECT id,telegram_id,support_chat_message_id FROM support_tickets WHERE id=? AND telegram_id=?",
+            (ticket_id, telegram_id),
+        ).fetchone()
+    if not ticket:
+        raise HTTPException(404, "Обращение не найдено")
+    if not EASYTRIP_SUPPORT_CHAT_ID or not ticket["support_chat_message_id"]:
+        raise HTTPException(503, "Чат поддержки временно недоступен. Попробуйте позже.")
+    try:
+        sent = telegram_api("sendMessage", {
+            "chat_id": int(EASYTRIP_SUPPORT_CHAT_ID),
+            "reply_to_message_id": int(ticket["support_chat_message_id"]),
+            "text": f"💬 Сообщение пользователя из Mini App · обращение №{ticket_id}:\n\n{message}",
+            "disable_web_page_preview": True,
+        })
+        group_message_id = (sent.get("result") or {}).get("message_id")
+        with db() as con:
+            con.execute(
+                "INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'user')",
+                (ticket_id, telegram_id, message),
+            )
+            if group_message_id:
+                con.execute(
+                    "INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'user')",
+                    (ticket_id, int(group_message_id)),
+                )
+            con.execute("UPDATE support_tickets SET status='in_progress' WHERE id=? AND telegram_id=?", (ticket_id, telegram_id))
+        return {"ok": True, "ticket_id": ticket_id, "message": "Сообщение отправлено оператору."}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("Failed to send Mini App reply for support ticket %s", ticket_id)
+        raise HTTPException(502, "Не удалось отправить сообщение оператору. Попробуйте ещё раз.") from exc
+
 @app.get("/api/support/tickets")
 def list_support_tickets(x_telegram_init_data: Optional[str] = Header(default=None)):
     user = telegram_user(x_telegram_init_data)
