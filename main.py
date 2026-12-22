@@ -557,9 +557,9 @@ def create_support_ticket(payload: SupportTicketPayload, x_telegram_init_data: O
             if message_id:
                 con.execute("INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'ticket')", (ticket_id, int(message_id)))
         return {"ok": True, "ticket_id": ticket_id, "status": "sent", "message": "Обращение отправлено оператору. Ответ придёт сюда в Telegram."}
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to forward support ticket %s", ticket_id)
-        return {"ok": True, "ticket_id": ticket_id, "status": "saved", "message": "Обращение сохранено, но не удалось доставить его в чат поддержки. Попробуйте позже."}
+        raise HTTPException(status_code=502, detail="Обращение сохранено, но Telegram не доставил его в Support. Проверь EASYTRIP_SUPPORT_CHAT_ID и права бота в группе.") from exc
 
 class SupportTicketReplyPayload(BaseModel):
     message: str
@@ -971,14 +971,14 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
             "notification_sent": True,
             "message": "Заявка отправлена в поддержку EasyTrip и ожидает ручной проверки.",
         }
-    except Exception:
+    except Exception as exc:
         logger.exception("Failed to forward passport evidence %s to support", row["id"])
-        return {
-            "evidence": row,
-            "trip_status": "pending",
-            "notification_sent": False,
-            "message": "Заявка сохранена, но уведомление в поддержку не доставлено. Проверьте настройки бота и чат поддержки в Render.",
-        }
+        # Do not return HTTP 200 for an undelivered notification: the Mini App must
+        # show a real delivery error instead of telling the user that the request was sent.
+        raise HTTPException(
+            status_code=502,
+            detail="Заявка сохранена, но Telegram не доставил уведомление в Support. Проверь EASYTRIP_SUPPORT_CHAT_ID, права бота в группе и webhook. Повтори отправку позже или обратись в поддержку.",
+        ) from exc
 
 @app.post("/api/admin/passport/evidence/{evidence_id}")
 def review_passport_evidence(evidence_id: int, decision: str, x_passport_review_token: Optional[str]=Header(default=None)):
