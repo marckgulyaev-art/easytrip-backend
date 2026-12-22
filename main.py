@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, time, sqlite3, logging, asyncio, re
+import os, json, hmac, hashlib, time, sqlite3, logging, asyncio
 from urllib.parse import parse_qsl
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Request as FastAPIRequest
@@ -20,7 +20,6 @@ TELEGRAM_WEBHOOK_SECRET = os.getenv("TELEGRAM_WEBHOOK_SECRET", "").strip()
 TELEGRAM_WEBHOOK_SETUP_TOKEN = os.getenv("TELEGRAM_WEBHOOK_SETUP_TOKEN", "").strip()
 TELEGRAM_WEBHOOK_URL = os.getenv("TELEGRAM_WEBHOOK_URL", "").strip()
 TELEGRAM_BOT_USERNAME = os.getenv("TELEGRAM_BOT_USERNAME", "TravelloXBot").strip().lstrip("@")
-EASYTRIP_SUPPORT_CHAT_ID = os.getenv("EASYTRIP_SUPPORT_CHAT_ID", "").strip()
 MINI_APP_URL = os.getenv("MINI_APP_URL", "https://marckgulyaev-art.github.io/easytrip-miniapp/").strip()
 app = FastAPI(title="EasyTrip API", version="0.3.0")
 app.add_middleware(CORSMiddleware, allow_origins=[x.strip() for x in ALLOWED_ORIGINS if x.strip()], allow_credentials=False, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-Telegram-Init-Data"])
@@ -45,19 +44,6 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE TABLE IF NOT EXISTS bot_users(chat_id INTEGER PRIMARY KEY, first_name TEXT DEFAULT '', username TEXT DEFAULT '', started_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE TABLE IF NOT EXISTS bot_referrals(invited_id INTEGER PRIMARY KEY, inviter_id INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        con.execute("CREATE TABLE IF NOT EXISTS gamification_events(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, action TEXT NOT NULL, target TEXT NOT NULL DEFAULT '', xp INTEGER NOT NULL DEFAULT 0, coins INTEGER NOT NULL DEFAULT 0, period_day TEXT NOT NULL, period_week TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_game_events_user_day ON gamification_events(telegram_id,period_day,action)")
-        con.execute("CREATE TABLE IF NOT EXISTS user_wallets(telegram_id INTEGER PRIMARY KEY, coins INTEGER NOT NULL DEFAULT 0)")
-        con.execute("CREATE TABLE IF NOT EXISTS support_tickets(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, category TEXT NOT NULL, message TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'new', support_chat_message_id INTEGER, created_at TEXT DEFAULT CURRENT_TIMESTAMP, answered_at TEXT)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_support_tickets_user ON support_tickets(telegram_id, id DESC)")
-        con.execute("CREATE TABLE IF NOT EXISTS support_ticket_replies(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, message TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'operator', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_support_replies_ticket ON support_ticket_replies(ticket_id, id)")
-        # Map every message posted to the support group (ticket + customer follow-ups)
-        # back to its ticket, so operators can reply to any turn in the conversation.
-        con.execute("CREATE TABLE IF NOT EXISTS support_ticket_messages(id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL, chat_message_id INTEGER NOT NULL UNIQUE, source TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
-        con.execute("CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket ON support_ticket_messages(ticket_id, chat_message_id)")
-        con.execute("CREATE TABLE IF NOT EXISTS club_redemptions(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, item_key TEXT NOT NULL, item_name TEXT NOT NULL, coins_spent INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,item_key))")
-        con.execute("CREATE TABLE IF NOT EXISTS coin_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -154,19 +140,13 @@ def telegram_api(method: str, payload: dict):
     return result
 
 
-def support_mini_app_url():
-    """Open Mini App directly on the support screen without changing the base URL."""
-    separator = "&" if "?" in MINI_APP_URL else "?"
-    return f"{MINI_APP_URL}{separator}startapp=support"
-
-
 def main_menu_keyboard():
     """Persistent Telegram chat keyboard for common EasyTrip actions."""
     return {
         "keyboard": [
             [{"text": "🌍 Открыть EasyTrip"}],
             [{"text": "📖 Возможности"}, {"text": "❓ Помощь"}],
-            [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка", "web_app": {"url": support_mini_app_url()}}],
+            [{"text": "👤 Мой профиль"}, {"text": "💬 Поддержка"}],
             [{"text": "🤝 Пригласить друга"}],
         ],
         "resize_keyboard": True,
@@ -203,7 +183,6 @@ def register_bot_commands_and_menu():
         {"command": "help", "description": "Помощь и возможности EasyTrip"},
         {"command": "profile", "description": "Мой профиль и цифровой паспорт"},
         {"command": "referral", "description": "Пригласить друга"},
-        {"command": "support", "description": "Связаться с поддержкой"},
     ]})
     telegram_api("setChatMenuButton", {"menu_button": {
         "type": "web_app",
@@ -332,97 +311,14 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     if not isinstance(message, dict):
         return {"ok": True, "ignored": True}
     chat = message.get("chat") or {}
-    text = (message.get("text") or "").strip()
-    chat_id = chat.get("id")
-    # One-time helper: reveal the current group ID so it can be added to Render.
-    # Telegram also sends non-text updates (stickers, photos, joins, etc.);
-    # never index split()[0] until a non-empty command token is available.
-    group_command = text.split(maxsplit=1)[0].split("@", 1)[0].lower() if text else ""
-    if chat.get("type") in ("group", "supergroup") and group_command == "/supportid":
-        await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": f"🛠 ID этой группы: {chat_id}\nДобавь это значение в Render → EASYTRIP_SUPPORT_CHAT_ID."})
-        return {"ok": True, "support_group_id": True}
-    # Replies in the private operator group are relayed to the original user.
-    if EASYTRIP_SUPPORT_CHAT_ID and str(chat_id) == EASYTRIP_SUPPORT_CHAT_ID:
-        reply_to = message.get("reply_to_message") or {}
-        original_id = reply_to.get("message_id")
-        if original_id and text and not text.startswith("/"):
-            with db() as con:
-                ticket = con.execute(
-                    "SELECT t.id,t.telegram_id FROM support_ticket_messages m JOIN support_tickets t ON t.id=m.ticket_id WHERE m.chat_message_id=?",
-                    (int(original_id),),
-                ).fetchone()
-                if not ticket:
-                    ticket = con.execute(
-                        "SELECT id,telegram_id FROM support_tickets WHERE support_chat_message_id=?",
-                        (int(original_id),),
-                    ).fetchone()
-                # Fallback for tickets created before the message-id mapping was saved.
-                if not ticket:
-                    original_text = (reply_to.get("text") or reply_to.get("caption") or "")
-                    match = re.search(r"EasyTrip\s*[—-]\s*обращение\s*№\s*(\d+)", original_text, re.IGNORECASE)
-                    if match:
-                        ticket = con.execute(
-                            "SELECT id,telegram_id FROM support_tickets WHERE id=?",
-                            (int(match.group(1)),),
-                        ).fetchone()
-                if ticket:
-                    try:
-                        telegram_api("sendMessage", {"chat_id": int(ticket["telegram_id"]), "text": f"💬 Ответ поддержки EasyTrip по обращению №{ticket['id']}:\n\n{text}"})
-                        con.execute("INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'operator')", (int(ticket["id"]), int(ticket["telegram_id"]), text))
-                        con.execute("UPDATE support_tickets SET status='answered', answered_at=CURRENT_TIMESTAMP WHERE id=?", (int(ticket["id"]),))
-                        telegram_api("sendMessage", {"chat_id": int(chat_id), "text": f"✅ Ответ по обращению №{ticket['id']} отправлен пользователю."})
-                    except Exception:
-                        logger.exception("Failed to relay support reply for ticket %s", ticket["id"])
-                else:
-                    logger.warning("Support group reply did not match a ticket: reply_message_id=%s", original_id)
-        return {"ok": True, "support_group": True}
     if chat.get("type") != "private":
         return {"ok": True, "ignored": True}
 
+    text = (message.get("text") or "").strip()
+    chat_id = chat.get("id")
     if not chat_id or not text:
         return {"ok": True, "ignored": True}
     user = message.get("from") or {}
-
-    # Route a customer's reply to a quoted EasyTrip operator message back to the
-    # same ticket. Telegram includes the quoted bot message in reply_to_message.
-    reply_to_private = message.get("reply_to_message") or {}
-    quoted_text = (reply_to_private.get("text") or reply_to_private.get("caption") or "")
-    ticket_match = re.search(r"Ответ поддержки EasyTrip по обращению\s*№\s*(\d+)", quoted_text, re.IGNORECASE)
-    if ticket_match and text and not text.startswith("/"):
-        ticket_id = int(ticket_match.group(1))
-        with db() as con:
-            ticket = con.execute(
-                "SELECT id,telegram_id,support_chat_message_id FROM support_tickets WHERE id=? AND telegram_id=?",
-                (ticket_id, int(chat_id)),
-            ).fetchone()
-        if not ticket:
-            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось найти это обращение. Откройте EasyTrip → Профиль → Помощь / оператор и отправьте новое сообщение."})
-            return {"ok": True, "support_followup": "ticket_not_found"}
-        if not EASYTRIP_SUPPORT_CHAT_ID or not ticket["support_chat_message_id"]:
-            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось доставить сообщение оператору. Попробуйте позже или отправьте новое обращение из приложения."})
-            return {"ok": True, "support_followup": "support_chat_unavailable"}
-        try:
-            forwarded = await asyncio.to_thread(
-                telegram_api,
-                "sendMessage",
-                {
-                    "chat_id": int(EASYTRIP_SUPPORT_CHAT_ID),
-                    "reply_to_message_id": int(ticket["support_chat_message_id"]),
-                    "text": f"💬 Дополнение пользователя к обращению №{ticket_id}:\n\n{text}",
-                    "disable_web_page_preview": True,
-                },
-            )
-            forwarded_id = (forwarded.get("result") or {}).get("message_id")
-            with db() as con:
-                con.execute("INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'user')", (ticket_id, int(chat_id), text))
-                if forwarded_id:
-                    con.execute("INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'user')", (ticket_id, int(forwarded_id)))
-                con.execute("UPDATE support_tickets SET status='in_progress' WHERE id=?", (ticket_id,))
-            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": f"✅ Ваше сообщение добавлено к обращению №{ticket_id}. Ответ оператора придёт сюда."})
-        except Exception:
-            logger.exception("Failed to forward customer follow-up for ticket %s", ticket_id)
-            await asyncio.to_thread(telegram_api, "sendMessage", {"chat_id": int(chat_id), "text": "Не удалось отправить сообщение оператору. Попробуйте ещё раз чуть позже."})
-        return {"ok": True, "support_followup": True}
 
     if text.startswith("/"):
         command = text.split()[0].split("@", 1)[0].lower()
@@ -481,16 +377,8 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     elif command == "/support":
         await asyncio.to_thread(telegram_api, "sendMessage", {
             "chat_id": int(chat_id),
-            "text": (
-                "💬 Поддержка EasyTrip\n\n"
-                "Нажмите кнопку ниже — откроется сразу раздел поддержки. "
-                "Вы сможете отправить обращение и посмотреть историю ответов.\n\n"
-                "Ответ оператора придёт в этот Telegram-чат."
-            ),
-            "reply_markup": {"inline_keyboard": [[{
-                "text": "💬 Открыть поддержку EasyTrip",
-                "web_app": {"url": support_mini_app_url()},
-            }]]},
+            "text": "💬 Канал поддержки EasyTrip пока настраивается. Если возникла проблема с приложением, напишите, что именно не работает, и мы добавим удобный способ связи в следующем обновлении.",
+            "reply_markup": main_menu_keyboard(),
         })
 
     return {"ok": True}
@@ -518,247 +406,11 @@ def setup_telegram_webhook(x_webhook_setup_token: Optional[str] = Header(default
     })
     register_bot_commands_and_menu()
     return {"ok": True, "webhook_registered": bool(result.get("ok")), "commands_configured": True, "menu_button_configured": True}
-# --- EasyTrip customer support ---
-class SupportTicketPayload(BaseModel):
-    category: str
-    message: str
-
-SUPPORT_CATEGORIES = {"app": "Работа приложения", "flights": "Авиабилеты", "hotels": "Отели", "passport": "Travel Passport", "club": "EasyTrip Club / Coins", "other": "Другое"}
-
-@app.post("/api/support/tickets")
-def create_support_ticket(payload: SupportTicketPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
-    user = telegram_user(x_telegram_init_data)
-    account = upsert_user(user)
-    tid = int(account["telegram_id"])
-    category = payload.category.strip().lower()
-    message = payload.message.strip()
-    if category not in SUPPORT_CATEGORIES:
-        raise HTTPException(400, "Выберите категорию обращения")
-    if len(message) < 8 or len(message) > 2000:
-        raise HTTPException(400, "Сообщение должно содержать от 8 до 2000 символов")
-    with db() as con:
-        cur = con.execute("INSERT INTO support_tickets(telegram_id,category,message) VALUES(?,?,?)", (tid, category, message))
-        ticket_id = int(cur.lastrowid)
-    if not EASYTRIP_SUPPORT_CHAT_ID:
-        logger.warning("Support ticket %s saved but support chat is not configured", ticket_id)
-        return {"ok": True, "ticket_id": ticket_id, "status": "saved", "message": "Обращение сохранено. Команда поддержки ещё подключает рабочий чат; ответ придёт после настройки."}
-    username = (user.get("username") or "нет").replace("<", "")
-    name = " ".join(x for x in [user.get("first_name", ""), user.get("last_name", "")] if x).strip() or "Пользователь"
-    text = (f"🆕 EasyTrip — обращение №{ticket_id}\n\n"
-            f"Категория: {SUPPORT_CATEGORIES[category]}\n"
-            f"Пользователь: {name} (@{username})\n"
-            f"Telegram ID: {tid}\n\n{message}\n\n"
-            "↩️ Ответьте на это сообщение, чтобы отправить ответ пользователю.")
-    try:
-        sent = telegram_api("sendMessage", {"chat_id": int(EASYTRIP_SUPPORT_CHAT_ID), "text": text, "disable_web_page_preview": True})
-        message_id = (sent.get("result") or {}).get("message_id")
-        with db() as con:
-            con.execute("UPDATE support_tickets SET support_chat_message_id=?, status='in_progress' WHERE id=?", (message_id, ticket_id))
-            if message_id:
-                con.execute("INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'ticket')", (ticket_id, int(message_id)))
-        return {"ok": True, "ticket_id": ticket_id, "status": "sent", "message": "Обращение отправлено оператору. Ответ придёт сюда в Telegram."}
-    except Exception:
-        logger.exception("Failed to forward support ticket %s", ticket_id)
-        return {"ok": True, "ticket_id": ticket_id, "status": "saved", "message": "Обращение сохранено, но не удалось доставить его в чат поддержки. Попробуйте позже."}
-
-class SupportTicketReplyPayload(BaseModel):
-    message: str
-
-@app.post("/api/support/tickets/{ticket_id}/replies")
-def create_support_ticket_reply(ticket_id: int, payload: SupportTicketReplyPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
-    """Allow the authenticated ticket owner to continue the conversation from Mini App."""
-    user = telegram_user(x_telegram_init_data)
-    telegram_id = int(user["id"])
-    message = payload.message.strip()
-    if len(message) < 1 or len(message) > 2000:
-        raise HTTPException(400, "Сообщение должно содержать от 1 до 2000 символов")
-    with db() as con:
-        ticket = con.execute(
-            "SELECT id,telegram_id,support_chat_message_id FROM support_tickets WHERE id=? AND telegram_id=?",
-            (ticket_id, telegram_id),
-        ).fetchone()
-    if not ticket:
-        raise HTTPException(404, "Обращение не найдено")
-    if not EASYTRIP_SUPPORT_CHAT_ID or not ticket["support_chat_message_id"]:
-        raise HTTPException(503, "Чат поддержки временно недоступен. Попробуйте позже.")
-    try:
-        sent = telegram_api("sendMessage", {
-            "chat_id": int(EASYTRIP_SUPPORT_CHAT_ID),
-            "reply_to_message_id": int(ticket["support_chat_message_id"]),
-            "text": f"💬 Сообщение пользователя из Mini App · обращение №{ticket_id}:\n\n{message}",
-            "disable_web_page_preview": True,
-        })
-        group_message_id = (sent.get("result") or {}).get("message_id")
-        with db() as con:
-            con.execute(
-                "INSERT INTO support_ticket_replies(ticket_id,telegram_id,message,source) VALUES(?,?,?,'user')",
-                (ticket_id, telegram_id, message),
-            )
-            if group_message_id:
-                con.execute(
-                    "INSERT OR IGNORE INTO support_ticket_messages(ticket_id,chat_message_id,source) VALUES(?,?,'user')",
-                    (ticket_id, int(group_message_id)),
-                )
-            con.execute("UPDATE support_tickets SET status='in_progress' WHERE id=? AND telegram_id=?", (ticket_id, telegram_id))
-        return {"ok": True, "ticket_id": ticket_id, "message": "Сообщение отправлено оператору."}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        logger.exception("Failed to send Mini App reply for support ticket %s", ticket_id)
-        raise HTTPException(502, "Не удалось отправить сообщение оператору. Попробуйте ещё раз.") from exc
-
-@app.get("/api/support/tickets")
-def list_support_tickets(x_telegram_init_data: Optional[str] = Header(default=None)):
-    user = telegram_user(x_telegram_init_data)
-    with db() as con:
-        rows = [dict(r) for r in con.execute("SELECT id,category,message,status,created_at,answered_at FROM support_tickets WHERE telegram_id=? ORDER BY id DESC LIMIT 20", (int(user["id"]),))]
-        for row in rows:
-            row["replies"] = [dict(reply) for reply in con.execute("SELECT message,source,created_at FROM support_ticket_replies WHERE ticket_id=? AND telegram_id=? ORDER BY id ASC", (int(row["id"]), int(user["id"]))) ]
-    for row in rows:
-        row["category_name"] = SUPPORT_CATEGORIES.get(row["category"], "Другое")
-    return {"tickets": rows}
-
-
-# --- Server-authoritative engagement rewards and quests ---
-from datetime import datetime, timezone
-from collections import Counter
-
-GAME_RULES = {
-    "app_open": (10, 5, "first_daily"),
-    "home_explore": (3, 1, "daily"),
-    "passport_open": (3, 1, "daily"),
-    "profile_open": (3, 1, "daily"),
-    "trip_open": (3, 1, "daily"),
-    "wizard_start": (10, 5, "daily"),
-    "questionnaire_done": (40, 20, "once"),
-    "recommendations_view": (10, 5, "daily"),
-    "flight_open": (10, 5, "daily"),
-    "hotel_open": (10, 5, "daily"),
-    "destination_details": (10, 5, "target_once"),
-    "destination_saved": (25, 12, "target_once"),
-    "collection_saved": (35, 18, "daily"),
-    "wishlist_add": (15, 7, "target_once"),
-    "catalog_open": (5, 2, "daily"),
-    "country_view": (10, 5, "target_once"),
-    "map_open": (5, 2, "daily"),
-    "map_country_click": (3, 1, "target_once"),
-    "evidence_submit": (5, 2, "target_once"),
-}
-
-class GameEventPayload(BaseModel):
-    action: str
-    target: str = ""
-
-def build_gamification(events):
-    today=datetime.now(timezone.utc).date()
-    day=today.isoformat()
-    week=today.strftime("%G-W%V")
-    daily=[e for e in events if e["period_day"]==day]
-    weekly=[e for e in events if e["period_week"]==week]
-    def distinct(rows, action):
-        return len({(r["target"] or r["action"]) for r in rows if r["action"]==action})
-    daily_quests=[
-        {"key":"daily_views","title":"Изучи 3 новых направления","progress":min(3,distinct(daily,"country_view")),"goal":3,"xp":50,"coins":20},
-        {"key":"daily_saves","title":"Сохрани 2 направления","progress":min(2,distinct(daily,"destination_saved")),"goal":2,"xp":40,"coins":15},
-        {"key":"daily_plan","title":"Заверши подбор путешествия","progress":min(1,sum(1 for e in daily if e["action"]=="questionnaire_done")),"goal":1,"xp":50,"coins":20},
-    ]
-    weekly_quests=[
-        {"key":"weekly_views","title":"Изучи 5 разных направлений","progress":min(5,distinct(weekly,"country_view")),"goal":5,"xp":150,"coins":50},
-        {"key":"weekly_saves","title":"Сохрани 5 направлений","progress":min(5,distinct(weekly,"destination_saved")),"goal":5,"xp":100,"coins":35},
-        {"key":"weekly_collections","title":"Сохрани 3 подборки","progress":min(3,sum(1 for e in weekly if e["action"]=="collection_saved")),"goal":3,"xp":150,"coins":50},
-        {"key":"weekly_search","title":"Открой поиск билетов и отелей","progress":int(any(e["action"]=="flight_open" for e in weekly))+int(any(e["action"]=="hotel_open" for e in weekly)),"goal":2,"xp":100,"coins":35},
-    ]
-    return {"daily":daily_quests,"weekly":weekly_quests,"daily_reset":"00:00 UTC","weekly_reset":"Monday 00:00 UTC"}
-
-@app.post("/api/gamification/event")
-def record_game_event(payload: GameEventPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
-    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
-    action=payload.action.strip(); target=payload.target.strip()[:120]
-    if action not in GAME_RULES: raise HTTPException(400,"Unsupported gamification event")
-    xp,coins,mode=GAME_RULES[action]
-    now=datetime.now(timezone.utc); day=now.date().isoformat(); week=now.strftime("%G-W%V")
-    if mode=="once": suffix="once"
-    elif mode=="target_once":
-        if not target: raise HTTPException(400,"This event requires a target")
-        suffix=target.casefold()
-    elif mode=="first_daily": suffix=day
-    else: suffix=day
-    event_key=f"{action}:{suffix}"
-    with db() as con:
-        cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,event_key,action,target,xp,coins,day,week))
-        if cur.rowcount:
-            con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(xp,tid))
-            con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
-            con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(coins,tid))
-            if coins:
-                con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"event:"+event_key,coins,"Награда за активность: "+action))
-        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
-        quests=build_gamification(events)
-        for period_name, quest_list, period_value in (("day",quests["daily"],day),("week",quests["weekly"],week)):
-            for quest in quest_list:
-                if quest["progress"] >= quest["goal"]:
-                    reward_key=f"quest_reward:{period_name}:{period_value}:{quest['key']}"
-                    reward_cur=con.execute("INSERT OR IGNORE INTO gamification_events(telegram_id,event_key,action,target,xp,coins,period_day,period_week) VALUES(?,?,?,?,?,?,?,?)",(tid,reward_key,"quest_reward",quest["key"],quest["xp"],quest["coins"],day,week))
-                    if reward_cur.rowcount:
-                        con.execute("UPDATE users SET xp=xp+?,updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?",(quest["xp"],tid))
-                        con.execute("UPDATE user_wallets SET coins=coins+? WHERE telegram_id=?",(quest["coins"],tid))
-                        if quest["coins"]:
-                            con.execute("INSERT OR IGNORE INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"quest:"+reward_key,quest["coins"],"Выполнено задание: "+quest["title"]))
-        account=con.execute("SELECT xp FROM users WHERE telegram_id=?",(tid,)).fetchone()
-        wallet=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()
-        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(tid,))]
-    return {"added":bool(cur.rowcount),"xp":account["xp"],"coins":wallet["coins"],"level":level_for_xp(account["xp"]),"gamification":build_gamification(events)}
-
-
-# --- EasyTrip Club: redeemable in-app digital rewards ---
-CLUB_ITEMS = {
-    "passport_frame_gold": {"name":"Коллекционный значок «Золотой исследователь»", "description":"Цифровая награда, которая навсегда останется в твоей коллекции EasyTrip Club.", "coins":50, "icon":"🏅", "category":"Значки"},
-    "badge_world_explorer": {"name":"Значок «Исследователь мира»", "description":"Коллекционная награда за активность в EasyTrip.", "coins":100, "icon":"🌍", "category":"Значки"},
-    "passport_theme_ocean": {"name":"Карточка «Морской маршрут»", "description":"Тематическая цифровая карточка в твоей коллекции наград.", "coins":150, "icon":"🌊", "category":"Коллекция"},
-}
-
-@app.get("/api/club")
-def club_data(x_telegram_init_data: Optional[str]=Header(default=None)):
-    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
-    with db() as con:
-        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
-        wallet=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()
-        owned=[dict(r) for r in con.execute("SELECT item_key,item_name,coins_spent,created_at FROM club_redemptions WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
-        ledger=[dict(r) for r in con.execute("SELECT amount,reason,created_at FROM coin_ledger WHERE telegram_id=? ORDER BY id DESC LIMIT 50",(tid,))]
-    xp=int(user["xp"])
-    tiers=[("Explorer",0),("Traveler",500),("Adventurer",1500),("Voyager",3500),("Elite",7000)]
-    status=max((name for name,threshold in tiers if xp>=threshold),key=lambda n: next(t for t in tiers if t[0]==n)[1])
-    return {"coins":wallet["coins"],"xp":xp,"status":status,"items":[{"key":k,**v,"owned":any(x["item_key"]==k for x in owned)} for k,v in CLUB_ITEMS.items()],"owned":owned,"ledger":ledger,"partner_rewards_available":False}
-
-class ClubRedeemPayload(BaseModel):
-    item_key: str
-
-@app.post("/api/club/redeem")
-def club_redeem(payload: ClubRedeemPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
-    u=telegram_user(x_telegram_init_data); user=upsert_user(u); tid=int(user["telegram_id"])
-    item=CLUB_ITEMS.get(payload.item_key)
-    if not item: raise HTTPException(404,"Награда не найдена")
-    with db() as con:
-        con.execute("BEGIN IMMEDIATE")
-        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(tid,))
-        existing=con.execute("SELECT id FROM club_redemptions WHERE telegram_id=? AND item_key=?",(tid,payload.item_key)).fetchone()
-        if existing: raise HTTPException(409,"Эта награда уже получена")
-        cur=con.execute("UPDATE user_wallets SET coins=coins-? WHERE telegram_id=? AND coins>=?",(item["coins"],tid,item["coins"]))
-        if not cur.rowcount: raise HTTPException(409,"Недостаточно Travel Coins")
-        con.execute("INSERT INTO club_redemptions(telegram_id,item_key,item_name,coins_spent) VALUES(?,?,?,?)",(tid,payload.item_key,item["name"],item["coins"]))
-        con.execute("INSERT INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"redeem:"+payload.item_key,-item["coins"],"Покупка награды: "+item["name"]))
-        balance=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()["coins"]
-    return {"ok":True,"coins":balance,"item":item["name"],"message":"Награда добавлена в коллекцию EasyTrip Club."}
-
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); user=upsert_user(u); countries=user_countries(user["telegram_id"]); xp=user["xp"]
     favs=user_favorites(user["telegram_id"])
-    with db() as con:
-        con.execute("INSERT OR IGNORE INTO user_wallets(telegram_id,coins) VALUES(?,0)",(user["telegram_id"],))
-        coins=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(user["telegram_id"],)).fetchone()["coins"]
-        events=[dict(r) for r in con.execute("SELECT action,target,xp,coins,period_day,period_week FROM gamification_events WHERE telegram_id=?",(user["telegram_id"],))]
-    return {"user":{"id":user["telegram_id"],"first_name":user["first_name"],"last_name":user["last_name"],"username":user["username"]},"xp":xp,"coins":coins,"trips":user["trips"],"mission":user["mission"],"visited":countries,"stampList":list(dict.fromkeys(countries+user_stamps(user["telegram_id"]))),"favorites":favs,"level":level_for_xp(xp),"gamification":build_gamification(events)}
+    return {"user":{"id":user["telegram_id"],"first_name":user["first_name"],"last_name":user["last_name"],"username":user["username"]},"xp":xp,"trips":user["trips"],"mission":user["mission"],"visited":countries,"stampList":list(dict.fromkeys(countries+user_stamps(user["telegram_id"]))),"favorites":favs,"level":level_for_xp(xp)}
 @app.post("/api/stamps")
 def add_stamp(payload: dict, x_telegram_init_data: Optional[str]=Header(default=None)):
     raise HTTPException(410, "Manual stamp issuance is disabled; stamps are earned through verified passport events.")
@@ -834,7 +486,7 @@ class PassportTripPayload(BaseModel):
 
 class PassportEvidencePayload(BaseModel):
     trip_id: int
-    evidence_type: str  # gps | booking | photo | instagram | purchase
+    evidence_type: str  # instagram | self_attestation | purchase
     evidence_value: str
     latitude: Optional[float] = None
     longitude: Optional[float] = None
@@ -907,7 +559,7 @@ def create_passport_trip(payload: PassportTripPayload, x_telegram_init_data: Opt
 @app.post("/api/passport/evidence")
 def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
-    if payload.evidence_type not in ("gps","booking","photo","instagram","purchase"): raise HTTPException(400,"Unsupported evidence type")
+    if payload.evidence_type not in ("instagram","self_attestation","purchase"): raise HTTPException(400,"Unsupported evidence type. Personal photos, tickets and GPS are not collected.")
     value=payload.evidence_value.strip()
     if len(value)>2000: raise HTTPException(400,"Evidence is too long")
     with db() as con:
@@ -923,7 +575,7 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
         cur=con.execute("INSERT INTO passport_evidence(trip_id,telegram_id,evidence_type,evidence_value,status) VALUES(?,?,?,?, 'pending')",(payload.trip_id,tid,payload.evidence_type,value))
         con.execute("UPDATE passport_trips SET status='pending' WHERE id=? AND status<>'verified'",(payload.trip_id,))
         row=dict(con.execute("SELECT * FROM passport_evidence WHERE id=?",(cur.lastrowid,)).fetchone())
-    return {"evidence":row,"trip_status":"pending","message":"Материал отправлен на проверку. Ссылки Instagram, билеты и фото не подтверждаются автоматически без надёжного источника."}
+    return {"evidence":row,"trip_status":"pending","message":"Заявка отправлена на проверку. EasyTrip хранит только ссылку на публикацию или текст заявления — личные фото, билеты и координаты не собираются."}
 
 @app.post("/api/admin/passport/evidence/{evidence_id}")
 def review_passport_evidence(evidence_id: int, decision: str, x_passport_review_token: Optional[str]=Header(default=None)):
