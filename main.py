@@ -930,11 +930,16 @@ def review_passport_evidence_record(evidence_id: int, decision: str):
             return {"status": evidence["status"], "evidence_id": evidence_id, "already_reviewed": True}
         con.execute("UPDATE passport_evidence SET status=? WHERE id=? AND status='pending'", (decision, evidence_id))
         if decision == "verified":
-            con.execute("UPDATE passport_trips SET status='verified' WHERE id=? AND telegram_id=?", (evidence["trip_id"], evidence["telegram_id"]))
+            con.execute("UPDATE passport_trips SET status='verified', trip_type='history' WHERE id=? AND telegram_id=?", (evidence["trip_id"], evidence["telegram_id"]))
             trip = con.execute("SELECT country FROM passport_trips WHERE id=?", (evidence["trip_id"],)).fetchone()
             if trip:
                 tid = int(evidence["telegram_id"])
-                grant_passport_reward(con, tid, "country:" + trip["country"], "Штамп страны: " + trip["country"], 150, "stamp")
+                country = trip["country"]
+                # Keep legacy profile counters/lists in sync with the authoritative passport.
+                con.execute("INSERT OR IGNORE INTO visited_countries(telegram_id,country) VALUES(?,?)", (tid, country))
+                con.execute("INSERT OR IGNORE INTO stamps(telegram_id,stamp) VALUES(?,?)", (tid, country))
+                con.execute("UPDATE users SET trips=(SELECT COUNT(*) FROM passport_trips WHERE telegram_id=? AND status='verified'), updated_at=CURRENT_TIMESTAMP WHERE telegram_id=?", (tid, tid))
+                grant_passport_reward(con, tid, "country:" + country, "Штамп страны: " + country, 150, "stamp")
                 evaluate_passport_rewards(con, tid)
         else:
             con.execute(
