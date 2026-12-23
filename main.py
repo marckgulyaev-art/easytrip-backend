@@ -41,6 +41,9 @@ def init_db():
         con.execute("CREATE TABLE IF NOT EXISTS stamps(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, stamp TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,stamp))")
         con.execute("CREATE TABLE IF NOT EXISTS passport_trips(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, country TEXT NOT NULL, city TEXT DEFAULT '', start_date TEXT, end_date TEXT, trip_type TEXT NOT NULL DEFAULT 'history', status TEXT NOT NULL DEFAULT 'unverified', source TEXT NOT NULL DEFAULT 'manual', notes TEXT DEFAULT '', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
         con.execute("CREATE TABLE IF NOT EXISTS passport_evidence(id INTEGER PRIMARY KEY AUTOINCREMENT, trip_id INTEGER NOT NULL, telegram_id INTEGER NOT NULL, evidence_type TEXT NOT NULL, evidence_value TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending', created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        evidence_columns = {row[1] for row in con.execute("PRAGMA table_info(passport_evidence)").fetchall()}
+        if "last_notification_sent_at" not in evidence_columns:
+            con.execute("ALTER TABLE passport_evidence ADD COLUMN last_notification_sent_at TEXT")
         con.execute("CREATE TABLE IF NOT EXISTS passport_rewards(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, reward_key TEXT NOT NULL, reward_type TEXT NOT NULL, reward_name TEXT NOT NULL, xp INTEGER NOT NULL DEFAULT 0, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,reward_key))")
         con.execute("CREATE TABLE IF NOT EXISTS passport_xp_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
         con.execute("CREATE TABLE IF NOT EXISTS bot_users(chat_id INTEGER PRIMARY KEY, first_name TEXT DEFAULT '', username TEXT DEFAULT '', started_at TEXT DEFAULT CURRENT_TIMESTAMP, last_seen_at TEXT DEFAULT CURRENT_TIMESTAMP)")
@@ -1066,6 +1069,8 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
             "reply_markup": passport_evidence_keyboard(int(row["id"])),
             "disable_web_page_preview": True,
         })
+        with db() as con:
+            con.execute("UPDATE passport_evidence SET last_notification_sent_at=CURRENT_TIMESTAMP WHERE id=? AND telegram_id=?", (int(row["id"]), tid))
         return {
             "evidence": row,
             "trip_status": "pending",
@@ -1080,6 +1085,55 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
             status_code=502,
             detail="Заявка сохранена, но Telegram не доставил уведомление в Support. Проверь EASYTRIP_SUPPORT_CHAT_ID, права бота в группе и webhook. Повтори отправку позже или обратись в поддержку.",
         ) from exc
+
+@app.post("/api/passport/evidence/resend")
+def resend_passport_evidence(payload: dict, x_telegram_init_data: Optional[str]=Header(default=None)):
+    """Retry delivery of the latest pending evidence for this user's trip without creating a duplicate evidence record."""
+    u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
+    try:
+        trip_id=int(payload.get("trip_id"))
+    except (TypeError, ValueError):
+        raise HTTPException(400, "trip_id is required")
+    with db() as con:
+        trip=con.execute("SELECT * FROM passport_trips WHERE id=? AND telegram_id=?", (trip_id,tid)).fetchone()
+        if not trip:
+            raise HTTPException(404, "Поездка не найдена")
+        evidence=con.execute("SELECT * FROM passport_evidence WHERE trip_id=? AND telegram_id=? AND status='pending' ORDER BY created_at DESC,id DESC LIMIT 1", (trip_id,tid)).fetchone()
+        if not evidence:
+            raise HTTPException(404, "Нет ожидающей проверки заявки для повторной отправки. Открой подтверждение посещения и отправь новую заявку.")
+        evidence=dict(evidence)
+        last_sent=evidence.get("last_notification_sent_at")
+        if last_sent:
+            from datetime import datetime, timezone
+            try:
+                sent=datetime.strptime(last_sent, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+                elapsed=(datetime.now(timezone.utc)-sent).total_seconds()
+                if elapsed < 30:
+                    raise HTTPException(429, f"Повторная отправка доступна через {max(1,int(30-elapsed))} сек.")
+            except ValueError:
+                pass
+    if not EASYTRIP_SUPPORT_CHAT_ID:
+        raise HTTPException(503, "Не настроен EASYTRIP_SUPPORT_CHAT_ID в Backend. Сообщение не отправлено.")
+    name=" ".join(x for x in [u.get("first_name", ""),u.get("last_name", "")] if x).strip() or "Пользователь"
+    username=(u.get("username") or "нет").replace("<", "")
+    labels={"instagram":"Ссылка на публикацию","self_attestation":"Заявление без публикации","gps":"Геолокация","booking":"Билет или бронирование","photo":"Фото","purchase":"Подтверждение покупки"}
+    notification=(
+        f"🔁 EasyTrip — повторная отправка заявки №{evidence['id']} на подтверждение посещения\n\n"
+        f"Страна: {trip['country']}\nГород: {trip['city'] or 'не указан'}\n"
+        f"Пользователь: {name} (@{username})\nTelegram ID: {tid}\nПоездка №: {trip_id}\n"
+        f"Способ: {labels.get(evidence['evidence_type'],evidence['evidence_type'])}\n\n"
+        f"Данные от пользователя:\n{evidence['evidence_value']}\n\n"
+        "Статус: ожидает ручной проверки. Это повторная доставка существующей заявки; новая заявка не создавалась."
+    )
+    try:
+        telegram_api("sendMessage", {"chat_id":int(EASYTRIP_SUPPORT_CHAT_ID),"text":notification,"reply_markup":passport_evidence_keyboard(int(evidence["id"])),"disable_web_page_preview":True})
+        with db() as con:
+            con.execute("UPDATE passport_evidence SET last_notification_sent_at=CURRENT_TIMESTAMP WHERE id=? AND telegram_id=?", (int(evidence["id"]),tid))
+        logger.info("Passport evidence resend delivered: evidence_id=%s telegram_id=%s", int(evidence["id"]),tid)
+        return {"ok":True,"notification_sent":True,"evidence_id":int(evidence["id"]),"message":"Уведомление повторно отправлено в Support. Новая заявка не создавалась."}
+    except Exception as exc:
+        logger.exception("Failed to resend passport evidence %s to support", int(evidence["id"]))
+        raise HTTPException(502,"Telegram снова не доставил уведомление. Проверь EASYTRIP_SUPPORT_CHAT_ID, права бота в группе и доступность Telegram.") from exc
 
 @app.post("/api/admin/passport/evidence/{evidence_id}")
 def review_passport_evidence(evidence_id: int, decision: str, x_passport_review_token: Optional[str]=Header(default=None)):
