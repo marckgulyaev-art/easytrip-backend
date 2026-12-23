@@ -328,6 +328,11 @@ async def telegram_webhook(request: FastAPIRequest, x_telegram_bot_api_secret_to
     except Exception as exc:
         raise HTTPException(400, "Invalid Telegram update") from exc
 
+    callback = update.get("callback_query")
+    if isinstance(callback, dict):
+        await asyncio.to_thread(handle_passport_moderation_callback, callback)
+        return {"ok": True, "passport_moderation_callback": True}
+
     message = update.get("message") or update.get("edited_message")
     if not isinstance(message, dict):
         return {"ok": True, "ignored": True}
@@ -513,7 +518,7 @@ def setup_telegram_webhook(x_webhook_setup_token: Optional[str] = Header(default
     result = telegram_api("setWebhook", {
         "url": TELEGRAM_WEBHOOK_URL,
         "secret_token": TELEGRAM_WEBHOOK_SECRET,
-        "allowed_updates": ["message"],
+        "allowed_updates": ["message", "callback_query"],
         "drop_pending_updates": False,
     })
     register_bot_commands_and_menu()
@@ -904,6 +909,96 @@ def create_passport_trip(payload: PassportTripPayload, x_telegram_init_data: Opt
         row=dict(con.execute("SELECT * FROM passport_trips WHERE id=?",(cur.lastrowid,)).fetchone())
     return {"trip":row,"message":"Поездка добавлена. Историческая поездка отображается как неподтверждённая и пока не даёт штамп или XP." if status=="unverified" else "Поездка добавлена в планы."}
 
+
+def passport_evidence_keyboard(evidence_id: int):
+    return {"inline_keyboard": [
+        [
+            {"text": "✅ Подтвердить", "callback_data": f"passport:verify:{evidence_id}"},
+            {"text": "❌ Отклонить", "callback_data": f"passport:reject:{evidence_id}"},
+        ],
+    ]}
+
+
+def review_passport_evidence_record(evidence_id: int, decision: str):
+    if decision not in ("verified", "rejected"):
+        raise ValueError("Invalid moderation decision")
+    with db() as con:
+        evidence = con.execute("SELECT * FROM passport_evidence WHERE id=?", (evidence_id,)).fetchone()
+        if not evidence:
+            raise LookupError("Evidence not found")
+        if evidence["status"] != "pending":
+            return {"status": evidence["status"], "evidence_id": evidence_id, "already_reviewed": True}
+        con.execute("UPDATE passport_evidence SET status=? WHERE id=? AND status='pending'", (decision, evidence_id))
+        if decision == "verified":
+            con.execute("UPDATE passport_trips SET status='verified' WHERE id=? AND telegram_id=?", (evidence["trip_id"], evidence["telegram_id"]))
+            trip = con.execute("SELECT country FROM passport_trips WHERE id=?", (evidence["trip_id"],)).fetchone()
+            if trip:
+                tid = int(evidence["telegram_id"])
+                grant_passport_reward(con, tid, "country:" + trip["country"], "Штамп страны: " + trip["country"], 150, "stamp")
+                evaluate_passport_rewards(con, tid)
+        else:
+            con.execute(
+                """UPDATE passport_trips SET status='unverified'
+                   WHERE id=? AND telegram_id=?
+                   AND NOT EXISTS (SELECT 1 FROM passport_evidence WHERE trip_id=? AND status='pending')
+                   AND NOT EXISTS (SELECT 1 FROM passport_evidence WHERE trip_id=? AND status='verified')""",
+                (evidence["trip_id"], evidence["telegram_id"], evidence["trip_id"], evidence["trip_id"]),
+            )
+        return {"status": decision, "evidence_id": evidence_id, "already_reviewed": False}
+
+
+def handle_passport_moderation_callback(callback: dict):
+    callback_id = callback.get("id")
+    message = callback.get("message") or {}
+    chat = message.get("chat") or {}
+    actor = callback.get("from") or {}
+    try:
+        data = (callback.get("data") or "").split(":")
+        if len(data) != 3 or data[0] != "passport" or data[1] not in ("verify", "reject"):
+            telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Неизвестное действие", "show_alert": True})
+            return
+        evidence_id = int(data[2])
+        if not EASYTRIP_SUPPORT_CHAT_ID or str(chat.get("id")) != EASYTRIP_SUPPORT_CHAT_ID:
+            telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Действие доступно только в группе Support", "show_alert": True})
+            return
+        member = telegram_api("getChatMember", {"chat_id": int(EASYTRIP_SUPPORT_CHAT_ID), "user_id": int(actor.get("id", 0))}).get("result", {})
+        if member.get("status") not in ("administrator", "creator"):
+            telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Только администратор Support может обработать заявку", "show_alert": True})
+            return
+        with db() as con:
+            evidence = con.execute("SELECT * FROM passport_evidence WHERE id=?", (evidence_id,)).fetchone()
+            if not evidence:
+                telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Заявка не найдена", "show_alert": True})
+                return
+            trip = con.execute("SELECT country FROM passport_trips WHERE id=?", (evidence["trip_id"],)).fetchone()
+        country = trip["country"] if trip else "страны"
+        decision = "verified" if data[1] == "verify" else "rejected"
+        result = review_passport_evidence_record(evidence_id, decision)
+        if result.get("already_reviewed"):
+            label = "уже подтверждена" if result["status"] == "verified" else "уже отклонена"
+        else:
+            label = "подтверждена" if decision == "verified" else "отклонена"
+        telegram_api("editMessageReplyMarkup", {
+            "chat_id": int(chat["id"]), "message_id": int(message["message_id"]),
+            "reply_markup": {"inline_keyboard": []},
+        })
+        telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": f"Заявка №{evidence_id} {label}"})
+        telegram_api("sendMessage", {
+            "chat_id": int(chat["id"]), "reply_to_message_id": int(message["message_id"]),
+            "text": f"Заявка №{evidence_id}: {label}." + (" Страна добавлена в паспорт, награда начислена." if decision == "verified" and not result.get("already_reviewed") else ""),
+        })
+        if not result.get("already_reviewed"):
+            user_text = (f"🎉 Посещение страны {country} подтверждено! Она добавлена в твой паспорт EasyTrip."
+                         if decision == "verified" else
+                         f"Заявка №{evidence_id} на подтверждение посещения отклонена. Можно отправить новую заявку с дополнительными сведениями.")
+            telegram_api("sendMessage", {"chat_id": int(evidence["telegram_id"]), "text": user_text})
+    except Exception:
+        logger.exception("Passport moderation callback failed")
+        try:
+            telegram_api("answerCallbackQuery", {"callback_query_id": callback_id, "text": "Не удалось обработать заявку. Проверь логи Backend.", "show_alert": True})
+        except Exception:
+            pass
+
 @app.post("/api/passport/evidence")
 def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_data: Optional[str]=Header(default=None)):
     u=telegram_user(x_telegram_init_data); tid=int(u["id"]); upsert_user(u)
@@ -963,6 +1058,7 @@ def submit_passport_evidence(payload: PassportEvidencePayload, x_telegram_init_d
         telegram_api("sendMessage", {
             "chat_id": int(EASYTRIP_SUPPORT_CHAT_ID),
             "text": notification,
+            "reply_markup": passport_evidence_keyboard(int(row["id"])),
             "disable_web_page_preview": True,
         })
         return {
@@ -985,20 +1081,12 @@ def review_passport_evidence(evidence_id: int, decision: str, x_passport_review_
     """Private moderation endpoint. Configure PASSPORT_REVIEW_TOKEN in Render."""
     if not PASSPORT_REVIEW_TOKEN or not x_passport_review_token or not hmac.compare_digest(PASSPORT_REVIEW_TOKEN,x_passport_review_token):
         raise HTTPException(403,"Review access denied")
-    if decision not in ("verified","rejected"): raise HTTPException(400,"Decision must be verified or rejected")
-    with db() as con:
-        evidence=con.execute("SELECT * FROM passport_evidence WHERE id=?",(evidence_id,)).fetchone()
-        if not evidence: raise HTTPException(404,"Evidence not found")
-        con.execute("UPDATE passport_evidence SET status=? WHERE id=?",(decision,evidence_id))
-        if decision=="verified":
-            con.execute("UPDATE passport_trips SET status='verified' WHERE id=? AND telegram_id=?",(evidence["trip_id"],evidence["telegram_id"]))
-            tid=evidence["telegram_id"]; trip=con.execute("SELECT country FROM passport_trips WHERE id=?",(evidence["trip_id"],)).fetchone()
-            if trip:
-                grant_passport_reward(con,tid,"country:"+trip["country"],"Штамп страны: "+trip["country"],150,"stamp")
-                evaluate_passport_rewards(con,tid)
-        else:
-            con.execute("UPDATE passport_trips SET status='unverified' WHERE id=? AND telegram_id=? AND NOT EXISTS (SELECT 1 FROM passport_evidence WHERE trip_id=? AND status='pending')",(evidence["trip_id"],evidence["telegram_id"],evidence["trip_id"]))
-    return {"status":decision,"evidence_id":evidence_id}
+    if decision not in ("verified","rejected"):
+        raise HTTPException(400,"Decision must be verified or rejected")
+    try:
+        return review_passport_evidence_record(evidence_id, decision)
+    except LookupError:
+        raise HTTPException(404,"Evidence not found")
 
 @app.get("/api/passport/map")
 def passport_map(x_telegram_init_data: Optional[str]=Header(default=None)):
