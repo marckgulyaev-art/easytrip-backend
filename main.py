@@ -1,4 +1,4 @@
-import os, json, hmac, hashlib, time, sqlite3, logging, asyncio, re
+import os, json, hmac, hashlib, time, sqlite3, logging, asyncio, re, secrets
 from urllib.parse import parse_qsl
 from typing import Optional
 from fastapi import FastAPI, HTTPException, Header, Request as FastAPIRequest
@@ -61,6 +61,8 @@ def init_db():
         con.execute("CREATE INDEX IF NOT EXISTS idx_support_ticket_messages_ticket ON support_ticket_messages(ticket_id, chat_message_id)")
         con.execute("CREATE TABLE IF NOT EXISTS club_redemptions(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, item_key TEXT NOT NULL, item_name TEXT NOT NULL, coins_spent INTEGER NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,item_key))")
         con.execute("CREATE TABLE IF NOT EXISTS coin_ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, event_key TEXT NOT NULL, amount INTEGER NOT NULL, reason TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(telegram_id,event_key))")
+        con.execute("CREATE TABLE IF NOT EXISTS account_reset_challenges(id INTEGER PRIMARY KEY AUTOINCREMENT, telegram_id INTEGER NOT NULL, token_hash TEXT NOT NULL, expires_at TEXT NOT NULL, created_at TEXT DEFAULT CURRENT_TIMESTAMP)")
+        con.execute("CREATE INDEX IF NOT EXISTS idx_account_reset_challenges_user ON account_reset_challenges(telegram_id, id DESC)")
 @app.on_event("startup")
 def startup(): init_db()
 
@@ -757,6 +759,93 @@ def club_redeem(payload: ClubRedeemPayload, x_telegram_init_data: Optional[str]=
         con.execute("INSERT INTO coin_ledger(telegram_id,event_key,amount,reason) VALUES(?,?,?,?)",(tid,"redeem:"+payload.item_key,-item["coins"],"Покупка награды: "+item["name"]))
         balance=con.execute("SELECT coins FROM user_wallets WHERE telegram_id=?",(tid,)).fetchone()["coins"]
     return {"ok":True,"coins":balance,"item":item["name"],"message":"Награда добавлена в коллекцию EasyTrip Club."}
+
+# --- Secure, two-step personal-data reset ---
+class AccountResetConfirmPayload(BaseModel):
+    challenge_token: str
+    confirmation: str
+
+RESET_CONFIRMATION_PHRASE = "УДАЛИТЬ МОИ ДАННЫЕ"
+RESETTABLE_TABLES = {
+    "users": "telegram_id",
+    "visited_countries": "telegram_id",
+    "favorites": "telegram_id",
+    "stamps": "telegram_id",
+    "passport_trips": "telegram_id",
+    "passport_evidence": "telegram_id",
+    "passport_rewards": "telegram_id",
+    "passport_xp_ledger": "telegram_id",
+    "gamification_events": "telegram_id",
+    "user_wallets": "telegram_id",
+    "support_tickets": "telegram_id",
+    "support_ticket_replies": "telegram_id",
+    "club_redemptions": "telegram_id",
+    "coin_ledger": "telegram_id",
+    "bot_users": "chat_id",
+}
+
+def account_reset_counts(con, tid):
+    counts = {}
+    for table, column in RESETTABLE_TABLES.items():
+        counts[table] = int(con.execute(f"SELECT COUNT(*) FROM {table} WHERE {column}=?", (tid,)).fetchone()[0])
+    counts["passport_evidence"] = int(con.execute("SELECT COUNT(*) FROM passport_evidence WHERE telegram_id=? OR trip_id IN (SELECT id FROM passport_trips WHERE telegram_id=?)", (tid, tid)).fetchone()[0])
+    counts["support_ticket_replies"] = int(con.execute("SELECT COUNT(*) FROM support_ticket_replies WHERE telegram_id=? OR ticket_id IN (SELECT id FROM support_tickets WHERE telegram_id=?)", (tid, tid)).fetchone()[0])
+    counts["support_ticket_messages"] = int(con.execute("SELECT COUNT(*) FROM support_ticket_messages WHERE ticket_id IN (SELECT id FROM support_tickets WHERE telegram_id=?)", (tid,)).fetchone()[0])
+    counts["bot_referrals"] = int(con.execute("SELECT COUNT(*) FROM bot_referrals WHERE invited_id=? OR inviter_id=?", (tid, tid)).fetchone()[0])
+    return counts
+
+@app.post("/api/account/reset/preview")
+def preview_account_reset(x_telegram_init_data: Optional[str] = Header(default=None)):
+    """Create a short-lived, one-time challenge; this endpoint never deletes data."""
+    u = telegram_user(x_telegram_init_data)
+    tid = int(u["id"])
+    token = secrets.token_urlsafe(32)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    from datetime import datetime, timedelta, timezone
+    expires = (datetime.now(timezone.utc) + timedelta(minutes=10)).isoformat()
+    with db() as con:
+        counts = account_reset_counts(con, tid)
+        con.execute("DELETE FROM account_reset_challenges WHERE telegram_id=?", (tid,))
+        con.execute("INSERT INTO account_reset_challenges(telegram_id,token_hash,expires_at) VALUES(?,?,?)", (tid, token_hash, expires))
+    return {
+        "ok": True,
+        "challenge_token": token,
+        "expires_in_seconds": 600,
+        "confirmation_phrase": RESET_CONFIRMATION_PHRASE,
+        "counts": counts,
+        "warning": "Удаление необратимо. Сообщения, уже отправленные в стороннюю Telegram-группу Support, автоматически не удаляются.",
+    }
+
+@app.post("/api/account/reset/confirm")
+def confirm_account_reset(payload: AccountResetConfirmPayload, x_telegram_init_data: Optional[str] = Header(default=None)):
+    """Delete only the authenticated Telegram user's EasyTrip records after explicit confirmation."""
+    u = telegram_user(x_telegram_init_data)
+    tid = int(u["id"])
+    if payload.confirmation != RESET_CONFIRMATION_PHRASE:
+        raise HTTPException(400, "Введите точную фразу подтверждения")
+    if not payload.challenge_token or len(payload.challenge_token) > 200:
+        raise HTTPException(400, "Код подтверждения недействителен")
+    token_hash = hashlib.sha256(payload.challenge_token.encode("utf-8")).hexdigest()
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc).isoformat()
+    with db() as con:
+        challenge = con.execute("SELECT id,expires_at FROM account_reset_challenges WHERE telegram_id=? AND token_hash=? ORDER BY id DESC LIMIT 1", (tid, token_hash)).fetchone()
+        if not challenge or challenge["expires_at"] < now:
+            con.execute("DELETE FROM account_reset_challenges WHERE telegram_id=?", (tid,))
+            raise HTTPException(410, "Подтверждение истекло. Начните сброс заново.")
+        counts = account_reset_counts(con, tid)
+        # Remove dependent rows first; no global tables or other users are touched.
+        con.execute("DELETE FROM support_ticket_messages WHERE ticket_id IN (SELECT id FROM support_tickets WHERE telegram_id=?)", (tid,))
+        con.execute("DELETE FROM support_ticket_replies WHERE telegram_id=? OR ticket_id IN (SELECT id FROM support_tickets WHERE telegram_id=?)", (tid, tid))
+        con.execute("DELETE FROM passport_evidence WHERE telegram_id=? OR trip_id IN (SELECT id FROM passport_trips WHERE telegram_id=?)", (tid, tid))
+        for table in ("passport_rewards", "passport_xp_ledger", "passport_trips", "visited_countries", "favorites", "stamps", "gamification_events", "user_wallets", "support_tickets", "club_redemptions", "coin_ledger"):
+            con.execute(f"DELETE FROM {table} WHERE telegram_id=?", (tid,))
+        con.execute("DELETE FROM bot_users WHERE chat_id=?", (tid,))
+        con.execute("DELETE FROM bot_referrals WHERE invited_id=? OR inviter_id=?", (tid, tid))
+        con.execute("DELETE FROM users WHERE telegram_id=?", (tid,))
+        con.execute("DELETE FROM account_reset_challenges WHERE telegram_id=?", (tid,))
+    logger.info("EasyTrip account data reset completed for telegram user %s", tid)
+    return {"ok": True, "deleted": counts, "message": "Данные EasyTrip удалены. При следующем открытии профиль создастся заново."}
 
 @app.get("/api/profile")
 def profile(x_telegram_init_data: Optional[str]=Header(default=None)):
