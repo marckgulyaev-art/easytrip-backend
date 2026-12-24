@@ -888,8 +888,15 @@ def passport_data(x_telegram_init_data: Optional[str]=Header(default=None)):
         rewards=[dict(r) for r in con.execute("SELECT * FROM passport_rewards WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
         evidence=[dict(r) for r in con.execute("SELECT e.* FROM passport_evidence e WHERE telegram_id=? ORDER BY created_at DESC",(tid,))]
         counts=passport_counts(con,tid)
-        xp=con.execute("SELECT xp FROM users WHERE telegram_id=?",(tid,)).fetchone()["xp"]
-    return {"trips":trips,"rewards":rewards,"evidence":evidence,"counts":counts,"xp":xp,"level":level_for_xp(xp),"stamp_catalog":[{"key":k,"name":v[0],"icon":v[1],"description":v[2],"xp":v[3]} for k,v in PASSPORT_STAMPS.items()]}
+        user_row=con.execute("SELECT xp,trips FROM users WHERE telegram_id=?",(tid,)).fetchone()
+        xp=user_row["xp"]
+        # Compatibility bridge: older EasyTrip versions stored visits/stamps in
+        # visited_countries and stamps, before Passport v2 introduced passport_trips.
+        legacy_visited=[r["country"] for r in con.execute("SELECT country FROM visited_countries WHERE telegram_id=? ORDER BY added_at",(tid,)).fetchall()]
+        legacy_stamps=[r["stamp"] for r in con.execute("SELECT stamp FROM stamps WHERE telegram_id=? ORDER BY created_at",(tid,)).fetchall()]
+        counts["countries"]=max(counts["countries"],len(set(legacy_visited)))
+        counts["trips"]=max(counts["trips"],int(user_row["trips"] or 0))
+    return {"trips":trips,"rewards":rewards,"evidence":evidence,"counts":counts,"legacy_visited":legacy_visited,"legacy_stamps":legacy_stamps,"xp":xp,"level":level_for_xp(xp),"stamp_catalog":[{"key":k,"name":v[0],"icon":v[1],"description":v[2],"xp":v[3]} for k,v in PASSPORT_STAMPS.items()]}
 
 @app.post("/api/passport/trips")
 def create_passport_trip(payload: PassportTripPayload, x_telegram_init_data: Optional[str]=Header(default=None)):
